@@ -43,4 +43,4 @@
 - `src/main.rs` 管理窗口和消息分发，`src/local.rs` 管理 ConPTY，`src/ssh.rs` 管理 SSH，`src/files.rs` 管理本地和远端文件，`src/monitor.rs` 负责主机监控。单元和集成测试位于对应模块及 `src/tests.rs`。
 
 ## 从源码构建
-![ScreenShot_2026-12-21_180056_540.png](docs%2Fiamges%2FScreenShot_2026-12-21_180056_540.png)
+![输入图片说明](docs/iamges/ScreenShot_2026-12-21_180056_540.png)
