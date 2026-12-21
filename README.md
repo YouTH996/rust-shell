@@ -41,3 +41,6 @@
 - `-Test` 会运行本地终端测试、目录与主机指纹测试、监控解析、回环 SSH 密码与 Ed25519 私钥认证、SFTP 二进制传输和同名保护测试。测试使用临时主机密钥和样例数据，不访问外部 SSH 主机。
 - `-Preview` 需要 Windows 桌面及 WebView2，运行独立的离屏渲染测试，将预览保存到 `target/ui-smoke.png`。测试数据只用于界面预览，不会打包进应用程序。
 - `src/main.rs` 管理窗口和消息分发，`src/local.rs` 管理 ConPTY，`src/ssh.rs` 管理 SSH，`src/files.rs` 管理本地和远端文件，`src/monitor.rs` 负责主机监控。单元和集成测试位于对应模块及 `src/tests.rs`。
+
+## 从源码构建
+![ScreenShot_2026-12-21_180056_540.png](docs%2Fiamges%2FScreenShot_2026-12-21_180056_540.png)
