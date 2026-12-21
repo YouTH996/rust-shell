@@ -1,0 +1,731 @@
+use super::*;
+use russh::{
+    Channel, ChannelId, Pty,
+    keys::{Algorithm, PrivateKey},
+    server::{self, Auth, ChannelOpenHandle, Msg, Session as ServerSession},
+};
+use russh_sftp::protocol::{
+    Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, SftpHandle, Status, StatusCode,
+};
+use serde_json::Value;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::{net::TcpListener, time::timeout};
+const SIZE: Size = Size {
+    cols: 100,
+    rows: 32,
+};
+
+fn capture() -> (Ui, mpsc::UnboundedReceiver<Value>) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    (
+        Ui {
+            id: 1,
+            sender: Arc::new(move |event| {
+                let _ = tx.send(event);
+            }),
+        },
+        rx,
+    )
+}
+
+#[tokio::test]
+async fn conpty_shell_io() -> Result<()> {
+    let (ui, mut events) = capture();
+    let (tx, rx) = mpsc::unbounded_channel();
+    let shell = tokio::spawn(local::run(ui, SIZE, rx));
+    let mut buf = Vec::new();
+    let mut sent = false;
+    timeout(Duration::from_secs(12), async {
+        while let Some(event) = events.recv().await {
+            if event["kind"] == "data" {
+                let chunk = STANDARD.decode(event["value"].as_str().unwrap())?;
+                // ConPTY asks the terminal emulator for its initial cursor position.
+                if chunk.windows(4).any(|v| v == b"\x1b[6n") {
+                    tx.send(Command::Input {
+                        data: "\x1b[1;1R".into(),
+                    })?;
+                }
+                buf.extend(chunk);
+            }
+            if !sent && String::from_utf8_lossy(&buf).contains("PS ") {
+                sent = true;
+                tx.send(Command::Resize {
+                    size: Size { cols: 80, rows: 25 },
+                })?;
+                tx.send(Command::Input {
+                    data: "Write-Output (2026 * 1234)\r".into(),
+                })?;
+            }
+            if String::from_utf8_lossy(&buf).contains("2500084") {
+                break;
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .unwrap_or_else(|_| panic!("PTY output: {:?}", String::from_utf8_lossy(&buf)))?;
+    drop(tx);
+    shell.await??;
+    assert!(String::from_utf8_lossy(&buf).contains("2500084"));
+    Ok(())
+}
+
+#[derive(Default)]
+struct Fixture(HashMap<ChannelId, Channel<Msg>>);
+impl server::Handler for Fixture {
+    type Error = anyhow::Error;
+    async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth> {
+        assert_eq!((user, password), ("test", "fixture"));
+        Ok(Auth::Accept)
+    }
+    async fn auth_publickey(
+        &mut self,
+        user: &str,
+        key: server::VerifiedPublicKey<'_>,
+    ) -> Result<Auth> {
+        assert_eq!(user, "test");
+        assert_eq!(key.public_key.algorithm(), Algorithm::Ed25519);
+        Ok(Auth::Accept)
+    }
+    async fn channel_open_session(
+        &mut self,
+        ch: Channel<Msg>,
+        reply: ChannelOpenHandle,
+        _: &mut ServerSession,
+    ) -> Result<()> {
+        self.0.insert(ch.id(), ch);
+        reply.accept().await;
+        Ok(())
+    }
+    async fn pty_request(
+        &mut self,
+        id: ChannelId,
+        _: &str,
+        cols: u32,
+        rows: u32,
+        _: u32,
+        _: u32,
+        _: &[(Pty, u32)],
+        s: &mut ServerSession,
+    ) -> Result<()> {
+        assert_eq!((cols, rows), (100, 32));
+        s.channel_success(id)?;
+        Ok(())
+    }
+    async fn shell_request(&mut self, id: ChannelId, s: &mut ServerSession) -> Result<()> {
+        s.channel_success(id)?;
+        Ok(())
+    }
+    async fn data(&mut self, id: ChannelId, data: &[u8], s: &mut ServerSession) -> Result<()> {
+        if self.0.contains_key(&id) {
+            s.data(id, data.to_vec())?;
+        }
+        Ok(())
+    }
+    async fn exec_request(
+        &mut self,
+        id: ChannelId,
+        cmd: &[u8],
+        s: &mut ServerSession,
+    ) -> Result<()> {
+        assert_eq!(cmd, monitor::LINUX_SAMPLE.as_bytes());
+        s.channel_success(id)?;
+        s.data(id, b"H fixture\nC 1024 128\nM 512 128 0 0\n".to_vec())?;
+        s.eof(id)?;
+        s.close(id)?;
+        Ok(())
+    }
+    async fn subsystem_request(
+        &mut self,
+        id: ChannelId,
+        name: &str,
+        s: &mut ServerSession,
+    ) -> Result<()> {
+        assert_eq!(name, "sftp");
+        let ch = self.0.remove(&id).unwrap();
+        s.channel_success(id)?;
+        russh_sftp::server::run(ch.into_stream(), Directory::default()).await;
+        Ok(())
+    }
+}
+struct Directory {
+    listed: bool,
+    files: HashMap<String, Vec<u8>>,
+    dirs: std::collections::HashSet<String>,
+    links: std::collections::HashSet<String>,
+}
+impl Default for Directory {
+    fn default() -> Self {
+        Self {
+            listed: false,
+            files: HashMap::from([("/home/test/已存在.txt".into(), b"original".to_vec())]),
+            dirs: ["/", "/home", "/home/test"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            links: Default::default(),
+        }
+    }
+}
+impl Directory {
+    fn exists(&self, path: &str) -> bool {
+        self.dirs.contains(path) || self.files.contains_key(path) || self.links.contains(path)
+    }
+    fn check_parent(&self, path: &str) -> Result<(), StatusCode> {
+        let (parent, _) = path.rsplit_once('/').unwrap();
+        if parent.is_empty() || self.dirs.contains(parent) {
+            Ok(())
+        } else {
+            Err(StatusCode::NoSuchFile)
+        }
+    }
+}
+impl russh_sftp::server::Handler for Directory {
+    type Error = StatusCode;
+    fn unimplemented(&self) -> StatusCode {
+        StatusCode::OpUnsupported
+    }
+    async fn realpath(&mut self, id: u32, path: String) -> Result<Name, StatusCode> {
+        Ok(Name {
+            id,
+            files: vec![File::dummy(if path == "." { "/home/test" } else { &path })],
+        })
+    }
+    async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, StatusCode> {
+        self.listed = false;
+        Ok(Handle {
+            id,
+            handle: path.into(),
+        })
+    }
+    async fn readdir(&mut self, id: u32, _: SftpHandle) -> Result<Name, StatusCode> {
+        if self.listed {
+            return Err(StatusCode::Eof);
+        }
+        self.listed = true;
+        Ok(Name {
+            id,
+            files: vec![File::dummy("测试.txt")],
+        })
+    }
+    async fn mkdir(
+        &mut self,
+        id: u32,
+        path: String,
+        _: FileAttributes,
+    ) -> Result<Status, StatusCode> {
+        self.check_parent(&path)?;
+        if path.ends_with("/拒绝") {
+            return Err(StatusCode::PermissionDenied);
+        }
+        if self.exists(&path) {
+            return Err(StatusCode::Failure);
+        }
+        self.dirs.insert(path.clone());
+        self.close(id, path.into()).await
+    }
+    async fn open(
+        &mut self,
+        id: u32,
+        path: String,
+        flags: OpenFlags,
+        _: FileAttributes,
+    ) -> Result<Handle, StatusCode> {
+        self.check_parent(&path)?;
+        if flags.contains(OpenFlags::WRITE) {
+            assert!(flags.contains(OpenFlags::CREATE | OpenFlags::EXCLUDE));
+            if self.exists(&path) {
+                return Err(StatusCode::Failure);
+            }
+            self.files.insert(path.clone(), Vec::new());
+        } else if !self.files.contains_key(&path) {
+            return Err(StatusCode::NoSuchFile);
+        }
+        Ok(Handle {
+            id,
+            handle: path.into(),
+        })
+    }
+    async fn write(
+        &mut self,
+        id: u32,
+        handle: SftpHandle,
+        offset: u64,
+        data: Vec<u8>,
+    ) -> Result<Status, StatusCode> {
+        let file = self
+            .files
+            .get_mut(std::str::from_utf8(handle.as_bytes()).unwrap())
+            .unwrap();
+        assert_eq!(offset as usize, file.len());
+        file.extend(data);
+        self.close(id, handle).await
+    }
+    async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, StatusCode> {
+        self.lstat(id, path).await
+    }
+    async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, StatusCode> {
+        let (mode, len) = if let Some(data) = self.files.get(&path) {
+            (0o100644, data.len() as u64)
+        } else if self.dirs.contains(&path) {
+            (0o040755, 0)
+        } else if self.links.contains(&path) {
+            (0o120777, 0)
+        } else {
+            return Err(StatusCode::NoSuchFile);
+        };
+        let attrs = FileAttributes {
+            permissions: Some(mode),
+            size: Some(len),
+            ..Default::default()
+        };
+        Ok(Attrs { id, attrs })
+    }
+    async fn read(
+        &mut self,
+        id: u32,
+        handle: SftpHandle,
+        offset: u64,
+        len: u32,
+    ) -> Result<Data, StatusCode> {
+        let file = &self.files[std::str::from_utf8(handle.as_bytes()).unwrap()];
+        if offset as usize >= file.len() {
+            return Err(StatusCode::Eof);
+        }
+        let end = (offset as usize + len as usize).min(file.len());
+        Ok(Data {
+            id,
+            data: file[offset as usize..end].to_vec(),
+        })
+    }
+    async fn close(&mut self, id: u32, _: SftpHandle) -> Result<Status, StatusCode> {
+        Ok(Status {
+            id,
+            status_code: StatusCode::Ok,
+            error_message: String::new(),
+            language_tag: String::new(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn dropped_files_skip_conflicts_keep_current_directory() -> Result<()> {
+    let (client, server) = tokio::io::duplex(256 * 1024);
+    russh_sftp::server::run(server, Directory::default()).await;
+    let sftp = russh_sftp::client::SftpSession::new(client).await?;
+    let (ui, mut events) = capture();
+    let dir = data_dir().join("drop");
+    std::fs::create_dir_all(&dir)?;
+    let conflict = dir.join("已存在.txt");
+    let data = dir.join("数据.bin");
+    std::fs::write(&conflict, b"skip")?;
+    std::fs::write(&data, b"dropped bytes")?;
+    let mut drops = drag::Drops::default();
+    let dropped = drops.event(wry::DragDropEvent::Drop {
+        position: (100, 200),
+        paths: vec![conflict.clone(), dir.clone(), data.clone()],
+    });
+    let message: Request = serde_json::from_value(json!({
+        "id":1,"op":"fileDrop","token":dropped["token"],"path":"/home/test","current":"/home"
+    }))?;
+    let Some(Command::Files { request }) = drops.resolve(message.command)? else {
+        panic!()
+    };
+    let (tx, rx) = mpsc::unbounded_channel();
+    tx.send(request)?;
+    drop(tx);
+    timeout(Duration::from_secs(8), files::worker(ui, Some(sftp), rx)).await?;
+    let mut results = Vec::new();
+    while let Some(event) = events.recv().await {
+        results.push(event);
+    }
+    let kinds = results
+        .iter()
+        .map(|r| r["kind"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(kinds.iter().filter(|&&k| k == "uploadSkipped").count(), 1);
+    assert!(!kinds.contains(&"uploadFailed"));
+    assert_eq!(kinds.last(), Some(&"fileIdle"));
+    let value = |kind: &str| &results.iter().find(|e| e["kind"] == kind).unwrap()["value"];
+    assert!(results.iter().any(|e| e["kind"] == "complete"
+        && e["value"]["name"] == "数据.bin"
+        && e["value"]["total"] == 13));
+    assert_eq!(
+        value("uploadSummary"),
+        &json!({"dir":"/home/test","summary":{"uploaded":3,"created":1,"merged":0,"failed":0,"skipped":1}})
+    );
+    assert_eq!(value("listing")["path"], "/home");
+    std::fs::remove_file(conflict)?;
+    std::fs::remove_file(data)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn recursive_upload_merges_and_preserves_empty_folders() -> Result<()> {
+    let mut remote = Directory::default();
+    remote.dirs.insert("/home/test/项目".into());
+    remote
+        .files
+        .insert("/home/test/项目/保护.txt".into(), b"old".to_vec());
+    remote
+        .files
+        .insert("/home/test/项目/冲突".into(), b"unchanged".to_vec());
+    remote.links.insert("/home/test/项目/链接".into());
+    let (client, server) = tokio::io::duplex(256 * 1024);
+    russh_sftp::server::run(server, remote).await;
+    let s = russh_sftp::client::SftpSession::new(client).await?;
+    let (ui, mut events) = capture();
+    let root = data_dir().join("项目");
+    let dirs = ["子目录", "子目录/空目录", "拒绝", "冲突", "链接"];
+    let contents = [
+        ("保护.txt", "new"),
+        ("数据.txt", "root"),
+        ("子目录/数据.txt", "嵌套内容"),
+        ("子目录/.hidden", "hidden"),
+        ("子目录/空文件", ""),
+        ("链接/禁止.txt", "ignored"),
+        ("冲突/禁止.txt", "ignored"),
+        ("拒绝/禁止.txt", "ignored"),
+    ];
+    std::fs::create_dir(&root)?;
+    for dir in dirs {
+        std::fs::create_dir(root.join(dir))?
+    }
+    for (file, body) in contents {
+        std::fs::write(root.join(file), body)?
+    }
+    timeout(
+        Duration::from_secs(10),
+        files::upload_batch(&ui, &s, vec![root.clone()], String::new(), "/home".into()),
+    )
+    .await??;
+    let mut log = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        log.push(event)
+    }
+    let summary = log.iter().find(|e| e["kind"] == "uploadSummary").unwrap();
+    assert_eq!(
+        summary["value"]["summary"],
+        json!({
+            "uploaded":4,"created":2,"merged":1,"skipped":3,"failed":1
+        }),
+        "{log:?}"
+    );
+    assert_eq!(log.last().unwrap()["value"]["path"], "/home");
+    assert!(!log.iter().any(|e| e["value"]["name"] == "禁止.txt"));
+    assert!(s.metadata("/home/test/项目/子目录/空目录").await?.is_dir());
+    assert!(
+        s.symlink_metadata("/home/test/项目/链接")
+            .await?
+            .is_symlink()
+    );
+    for (file, expected) in [
+        ("数据.txt", "root"),
+        ("子目录/数据.txt", "嵌套内容"),
+        ("子目录/.hidden", "hidden"),
+        ("子目录/空文件", ""),
+        ("保护.txt", "old"),
+        ("冲突", "unchanged"),
+    ] {
+        assert_eq!(
+            s.read(format!("/home/test/项目/{file}")).await?,
+            expected.as_bytes()
+        );
+    }
+    // Repeat the same upload. It must merge all folders without replacing any file.
+    files::upload_batch(
+        &ui,
+        &s,
+        vec![root.clone()],
+        "/home/test".into(),
+        "/home".into(),
+    )
+    .await?;
+    let repeated = std::iter::from_fn(|| events.try_recv().ok())
+        .find(|e| e["kind"] == "uploadSummary")
+        .unwrap();
+    assert_eq!(
+        repeated["value"]["summary"],
+        json!({
+            "uploaded":0,"created":0,"merged":3,"skipped":7,"failed":1
+        })
+    );
+    for (file, _) in contents {
+        std::fs::remove_file(root.join(file))?
+    }
+    for dir in dirs.into_iter().rev() {
+        std::fs::remove_dir(root.join(dir))?
+    }
+    std::fs::remove_dir(root)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn sftp_binary_roundtrip_and_overwrite_guard() -> Result<()> {
+    let (client, server) = tokio::io::duplex(256 * 1024);
+    russh_sftp::server::run(server, Directory::default()).await;
+    let s = russh_sftp::client::SftpSession::new(client).await?;
+    let (ui, _) = capture();
+    let dir = data_dir();
+    let source = dir.join("数据.bin");
+    let dest = dir.join("other.bin");
+    let original: Vec<u8> = (0..350001).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&source, &original)?;
+    for _ in 0..2 {
+        files::upload_batch(
+            &ui,
+            &s,
+            vec![source.clone()],
+            "/home/test".into(),
+            "/home/test".into(),
+        )
+        .await?;
+        std::fs::write(&source, b"must not overwrite")?;
+    }
+    files::download(&ui, &s, "/home/test/数据.bin", &dest).await?;
+    assert!(
+        files::download(&ui, &s, "/home/test/数据.bin", &dest)
+            .await
+            .is_err()
+    );
+    assert!(std::fs::read(&dest)? == original);
+    std::fs::remove_file(source)?;
+    std::fs::remove_file(dest)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn ssh_loopback_pty_sftp_and_metrics() -> Result<()> {
+    loopback(String::new()).await
+}
+
+#[tokio::test]
+async fn ssh_loopback_key_login() -> Result<()> {
+    let path = data_dir().join("fixture_ed25519");
+    PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?
+        .write_openssh_file(&path, russh::keys::ssh_key::LineEnding::LF)?;
+    let result = loopback(path.to_string_lossy().into_owned()).await;
+    std::fs::remove_file(path)?;
+    result
+}
+
+async fn loopback(identity: String) -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;
+    let fp = key
+        .public_key()
+        .fingerprint(russh::keys::HashAlg::Sha256)
+        .to_string();
+    let config = server::Config {
+        keys: vec![key],
+        ..Default::default()
+    };
+    let server = tokio::spawn(async move {
+        let (sock, _) = listener.accept().await.unwrap();
+        server::run_stream(Arc::new(config), sock, Fixture::default())
+            .await
+            .unwrap()
+            .await
+    });
+    let (ui, mut events) = capture();
+    let (tx, rx) = mpsc::unbounded_channel();
+    let (trust, answer) = oneshot::channel();
+    let mut trust = Some(trust);
+    let target = serde_json::from_value(
+        json!({"host":"127.0.0.1","port":port,"user":"test","password":if identity.is_empty(){"fixture"}else{""},"key":identity,"monitor":true}),
+    )?;
+    let client = tokio::spawn(ssh::run(ui, target, SIZE, rx, answer));
+    let (mut echo, mut files, mut stats) = (false, false, false);
+    timeout(Duration::from_secs(12), async {
+        while let Some(event) = events.recv().await {
+            let value = &event["value"];
+            match event["kind"].as_str().unwrap() {
+                "verify" => {
+                    assert_eq!(value["fingerprint"], fp);
+                    trust.take().unwrap().send(true).unwrap();
+                }
+                "ready" => {
+                    tx.send(Command::Input {
+                        data: "echo".into(),
+                    })?;
+                    tx.send(Command::Files {
+                        request: files::Request::List {
+                            path: String::new(),
+                        },
+                    })?;
+                }
+                "data" => {
+                    assert_eq!(*value, STANDARD.encode("echo"));
+                    echo = true
+                }
+                "listing" => {
+                    assert_eq!(value["entries"][0]["name"], "测试.txt");
+                    files = true
+                }
+                "stats" => {
+                    assert_eq!(value["host"], "fixture");
+                    stats = true
+                }
+                "monitorError" | "fileError" => panic!("{value}"),
+                _ => {}
+            }
+            if echo && files && stats {
+                break;
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    drop(tx);
+    client.await??;
+    server.abort();
+    assert!(echo && files && stats && trust.is_none());
+    Ok(())
+}
+
+#[test]
+#[ignore = "Requires a Windows desktop and WebView2. Uses only static display fixtures."]
+fn render_workbench() -> Result<()> {
+    use tao::platform::{run_return::EventLoopExtRunReturn, windows::EventLoopBuilderExtWindows};
+    use webview2_com::{
+        CapturePreviewCompletedHandler,
+        Microsoft::Web::WebView2::Win32::COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
+    };
+    use windows::{
+        Win32::{
+            System::Com::{STGM_CREATE, STGM_SHARE_EXCLUSIVE, STGM_WRITE},
+            UI::Shell::SHCreateStreamOnFileEx,
+        },
+        core::HSTRING,
+    };
+    use wry::WebViewExtWindows;
+
+    let mut events = EventLoopBuilder::<String>::with_user_event()
+        .with_any_thread(true)
+        .build();
+    let proxy = events.create_proxy();
+    let sender = proxy.clone();
+    let window = WindowBuilder::new()
+        .with_visible(false)
+        .with_inner_size(LogicalSize::new(1380, 880))
+        .build(&events)?;
+    let mut context = WebContext::new(Some(data_dir().join("web")));
+    let view = webview(&mut context)
+        .with_drag_drop_handler(|_| true)
+        .with_ipc_handler(move |req| {
+            let _ = sender.send_event(req.body().clone());
+        })
+        .build(&window)?;
+    let began = Instant::now();
+    let mut captured = false;
+    let mut done = false;
+    let mut cursor_reply = false;
+    let mut file_request = false;
+    let mut rendered = false;
+    let mut folder_request = false;
+    let mut folder_ui = false;
+    let mut drop_results = Vec::new();
+    let mut start = None;
+    let path = std::env::current_dir()?.join("target/ui-smoke.png");
+    events.run_return(|event, _, flow| {
+        *flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(100));
+        if let Event::UserEvent(message) = event {
+            if message == "done" {
+                done = true;
+                *flow = ControlFlow::Exit;
+                return;
+            }
+            if message == "rendered" {
+                rendered = true;
+            } else if message == "folder-ui-ok" {
+                folder_ui = true;
+            } else {
+                let request: Request = serde_json::from_str(&message).unwrap();
+                match request.command {
+                    Command::Start { .. } if start.is_none() => {
+                        view.evaluate_script(include_str!("../ui/fixture.js"))
+                            .unwrap();
+                        view.evaluate_script(include_str!("../ui/drag-fixture.js"))
+                            .unwrap();
+                        start = Some(Instant::now());
+                    }
+                    Command::Input { data } if data.starts_with("\x1b[") && data.ends_with('R') => {
+                        cursor_reply = true
+                    }
+                    Command::Files {
+                        request: files::Request::List { .. },
+                    } => file_request = true,
+                    Command::Files {
+                        request:
+                            files::Request::Upload {
+                                folders: true,
+                                path,
+                            },
+                    } if path == "/home/test" => folder_request = true,
+                    Command::FileDrop { token, path, .. } => drop_results.push((token, path)),
+                    _ => {}
+                }
+            }
+        }
+        if !captured && start.is_some_and(|t| t.elapsed() > Duration::from_millis(900)) {
+            captured = true;
+            let sender = proxy.clone();
+            // The COM stream and WebView are created on this test's UI thread.
+            unsafe {
+                let stream = SHCreateStreamOnFileEx(
+                    &HSTRING::from(path.as_os_str()),
+                    (STGM_CREATE | STGM_WRITE | STGM_SHARE_EXCLUSIVE).0,
+                    0,
+                    true,
+                    None,
+                )
+                .unwrap();
+                let callback = CapturePreviewCompletedHandler::create(Box::new(move |result| {
+                    result?;
+                    let _ = sender.send_event("done".to_string());
+                    Ok(())
+                }));
+                view.webview()
+                    .CapturePreview(
+                        COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
+                        &stream,
+                        &callback,
+                    )
+                    .unwrap();
+            }
+        }
+        if began.elapsed() > Duration::from_secs(12) {
+            *flow = ControlFlow::Exit
+        }
+    });
+    assert!(
+        done,
+        "render timed out, initial frame loaded: {}",
+        start.is_some()
+    );
+    assert!(
+        rendered && file_request && cursor_reply,
+        "rendered={rendered}, file_request={file_request}, cursor_reply={cursor_reply}"
+    );
+    assert!(
+        folder_ui && folder_request,
+        "folder_ui={folder_ui}, folder_request={folder_request}"
+    );
+    assert_eq!(
+        drop_results,
+        vec![
+            (1, None),
+            (2, Some("/home/test".into())),
+            (3, Some("/home/test/文档".into())),
+            (4, Some("/home/test/文档".into())),
+            (5, Some("/home".into())),
+            (6, None),
+            (7, None)
+        ]
+    );
+    Ok(())
+}

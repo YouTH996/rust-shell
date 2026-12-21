@@ -1,0 +1,6 @@
+/.tools
+/target
+/node_modules
+/dist
+/RustShell-*.zip
+*.log

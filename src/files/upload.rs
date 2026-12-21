@@ -1,0 +1,151 @@
+use super::{Ui, join, transfer};
+use anyhow::{Context, Result, ensure};
+use russh_sftp::{client::SftpSession, protocol::OpenFlags};
+use serde::Serialize;
+use serde_json::json;
+use std::{
+    os::windows::fs::MetadataExt,
+    path::{Path, PathBuf},
+};
+use tokio::fs;
+
+#[derive(Default, Serialize)]
+pub(super) struct Summary {
+    pub uploaded: usize,
+    pub created: usize,
+    merged: usize,
+    skipped: usize,
+    failed: usize,
+}
+
+struct Folder {
+    entries: Box<fs::ReadDir>,
+    remote: String,
+}
+
+enum Outcome {
+    Uploaded,
+    Folder { folder: Folder, created: bool },
+    Skipped(&'static str),
+}
+
+// Junctions, directory symlinks and other reparse points can lead outside
+// the selected tree or back to a parent. Inspect the entry without following it.
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+
+async fn visit(ui: &Ui, s: &SftpSession, src: &Path, parent: &str) -> Result<Outcome> {
+    let name = src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("无法上传驱动器根目录或无效名称")?;
+    let dest = join(parent, name, true)?;
+    let meta = fs::symlink_metadata(src)
+        .await
+        .context("无法读取本地文件信息")?;
+    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || meta.is_symlink() {
+        return Ok(Outcome::Skipped("不跟随本地链接、目录联接或其他重解析点"));
+    }
+    if meta.is_dir() {
+        let entries = fs::read_dir(src).await.context("无法打开本地目录")?;
+        // Create before enumerating children to preserve empty folders. SFTP v3
+        // can report an existing directory as a generic mkdir failure.
+        let created = match s.create_dir(dest.as_str()).await {
+            Ok(()) => true,
+            Err(error) => match s.symlink_metadata(dest.as_str()).await {
+                Ok(m) if m.is_dir() => false,
+                Ok(m) if m.is_symlink() => {
+                    return Ok(Outcome::Skipped("不跟随远端符号链接，已跳过整个子目录"));
+                }
+                Ok(_) => return Ok(Outcome::Skipped("远端同名项不是目录，已跳过整个子目录")),
+                Err(_) => return Err(error).context("无法创建或验证远端目录"),
+            },
+        };
+        return Ok(Outcome::Folder {
+            folder: Folder {
+                entries: Box::new(entries),
+                remote: dest,
+            },
+            created,
+        });
+    }
+    if !meta.is_file() {
+        return Ok(Outcome::Skipped("仅上传普通文件和目录"));
+    }
+    let input = fs::File::open(src).await.context("无法打开本地文件")?;
+    let total = input.metadata().await?.len();
+    let flags = OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE;
+    let output = match s.open_with_flags(dest.as_str(), flags).await {
+        Ok(file) => file,
+        Err(e) => {
+            if s.symlink_metadata(dest.as_str()).await.is_ok() {
+                return Ok(Outcome::Skipped("远端已有同名项，保留原内容"));
+            }
+            return Err(e).context("无法创建远端文件，请检查权限或是否重名");
+        }
+    };
+    transfer(ui, name, total, input, output)
+        .await
+        .context("上传中断，远端文件可能不完整")?;
+    Ok(Outcome::Uploaded)
+}
+
+pub(super) async fn tree(
+    ui: &Ui,
+    s: &SftpSession,
+    sources: Vec<PathBuf>,
+    dir: &str,
+) -> Result<Summary> {
+    ensure!(!sources.is_empty(), "没有可上传的文件或文件夹");
+    let mut summary = Summary::default();
+    let mut stack = Vec::<Folder>::new();
+    let mut roots = sources.into_iter();
+    // Keep one iterator per active directory, never the entire local tree.
+    loop {
+        let (src, parent) = if let Some(top) = stack.last_mut() {
+            match top.entries.next_entry().await {
+                Ok(Some(item)) => (item.path(), top.remote.as_str()),
+                result => {
+                    if let Err(error) = result {
+                        summary.failed += 1;
+                        ui.emit(
+                            "uploadFailed",
+                            json!({"dir":top.remote,"name":"读取目录","reason":error.to_string()}),
+                        );
+                    }
+                    stack.pop();
+                    continue;
+                }
+            }
+        } else if let Some(src) = roots.next() {
+            (src, dir)
+        } else {
+            break;
+        };
+        let name = src.file_name().unwrap_or_default().to_string_lossy();
+        ui.emit(
+            "uploadStart",
+            json!({"name":name,"dir":parent,"uploaded":summary.uploaded}),
+        );
+        match visit(ui, s, &src, parent).await {
+            Ok(Outcome::Uploaded) => summary.uploaded += 1,
+            Ok(Outcome::Folder { folder, created }) => {
+                if created {
+                    summary.created += 1
+                } else {
+                    summary.merged += 1
+                }
+                ui.emit("uploadFolder", json!({"created":created}));
+                stack.push(folder);
+            }
+            Ok(Outcome::Skipped(reason)) => {
+                summary.skipped += 1;
+                ui.emit("uploadSkipped", json!({"reason":reason}));
+            }
+            Err(error) => {
+                summary.failed += 1;
+                ui.emit("uploadFailed", json!({"reason":format!("{error:#}")}));
+            }
+        }
+    }
+    Ok(summary)
+}

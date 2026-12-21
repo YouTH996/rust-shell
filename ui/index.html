@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>RustShell</title>
+<link rel="stylesheet" href="vendor/xterm.css">
+<link rel="stylesheet" href="app.css">
+<script defer src="vendor/icons.js"></script>
+<script defer src="vendor/xterm.js"></script>
+<script defer src="vendor/addon-fit.js"></script>
+<script defer src="vendor/addon-search.js"></script>
+<script defer src="app.js"></script>
+<script defer src="files.js"></script>
+<script defer src="panels.js"></script>
+</head>
+<body>
+<header>
+  <div class="brand"><i data-i="Terminal"></i>RustShell<button id="hideSide" title="收起监控面板" data-i="PanelLeftClose"></button></div>
+  <button id="showSide" title="展开监控面板" data-i="PanelLeftOpen"></button>
+  <div id="tabs"></div>
+  <button id="addLocal" title="新建本地终端 (Ctrl+Shift+T)" data-i="Plus"></button>
+  <div class="spacer"></div>
+  <button class="primary" id="connect" data-i="Plus">新建连接</button>
+  <button id="settings" title="设置" data-i="Settings"></button>
+</header>
+
+<aside>
+  <section class="host">
+    <div class="hostLine"><div id="device" data-i="Monitor"></div><div><b id="hostname">本地主机</b><div id="platform">Windows</div></div></div>
+    <div class="hostInfo"><span id="uptime"></span><button id="copyHost" title="复制主机地址" data-i="Copy"></button></div>
+  </section>
+  <div id="notice" hidden></div>
+  <div id="metrics">
+    <section><h3 data-i="Gauge">系统资源</h3><div id="resources"></div></section>
+    <section>
+      <h3 data-i="Activity">网络流量<span class="tiny" id="period"></span></h3>
+      <div class="speeds"><span data-i="ArrowUp" class="up">上传 <b id="up">—</b></span><span data-i="ArrowDown" class="down">下载 <b id="down">—</b></span></div>
+      <div id="chart"></div>
+    </section>
+    <section><h3 data-i="HardDrive">磁盘使用</h3><div id="disks"></div></section>
+    <section class="proc"><h3 data-i="Layers">进程排行</h3>
+      <div class="procRow procHead"><span>进程名称</span><button id="sortCpu">CPU</button><button id="sortMem">内存</button></div>
+      <div id="procRows"></div>
+    </section>
+  </div>
+</aside>
+<div id="sideSizer"></div>
+<main>
+  <div id="console">
+    <div id="terminals"></div>
+    <div id="termTools">
+      <button id="find" title="查找 (Ctrl+Shift+F)" data-i="Search"></button>
+      <button id="copy" title="复制选中内容" data-i="Copy"></button>
+      <button id="paste" title="粘贴" data-i="Clipboard"></button>
+      <button id="clear" title="清空滚动记录" data-i="Eraser"></button>
+      <button id="maximize" title="展开终端" data-i="Maximize2"></button>
+    </div>
+    <form id="searchBar" hidden><input id="query" placeholder="在终端中查找"><button type="button" id="prev" title="上一个" data-i="ChevronUp"></button><button title="下一个" data-i="ChevronDown"></button><button type="button" id="endFind" title="关闭" data-i="X"></button></form>
+    <form id="commandBar"><i data-i="Terminal"></i><input id="line" autocomplete="off" spellcheck="false" placeholder="输入命令，按 Enter 执行"><button type="button" id="history" data-i="History" title="命令历史">历史</button><button id="send" title="发送命令" data-i="CornerDownLeft"></button></form>
+    <div id="historyList" hidden></div>
+  </div>
+  <div id="dockSizer"></div>
+  <div id="dock">
+    <nav>
+      <button data-pane="files" data-i="FolderOpen" class="active">文件管理</button>
+      <button data-pane="snippets" data-i="SquareTerminal">常用命令</button>
+      <button data-pane="transfers" data-i="ArrowDownUp">传输记录</button>
+      <span class="spacer"></span>
+      <button id="upload" data-i="Upload" title="上传文件">上传文件</button>
+      <button id="uploadFolder" data-i="FolderTree" title="上传文件夹及其全部内容">上传文件夹</button>
+      <button id="download" data-i="Download">下载</button>
+      <button id="mkdir" data-i="FolderPlus">新建文件夹</button>
+      <button id="addSnippet" data-i="Plus" hidden>添加命令</button>
+      <button id="hideDock" title="收起面板" data-i="ChevronDown"></button>
+    </nav>
+    <div id="files" class="pane">
+      <div class="pathRow">
+        <button id="back" title="后退" data-i="ArrowLeft"></button>
+        <button id="parent" title="上一级" data-i="ArrowUp"></button>
+        <button id="home" title="主目录" data-i="House"></button>
+        <div id="crumbs" title="单击空白处编辑路径"></div>
+        <input id="path" spellcheck="false" hidden>
+        <button id="refresh" title="刷新" data-i="RefreshCw"></button>
+        <label id="filterBox" data-i="Search"><input type="search" autocomplete="off" id="filter" placeholder="筛选文件"></label>
+      </div>
+      <div class="explorer">
+        <div id="tree"></div>
+        <div class="table">
+          <div class="fileRow heads">
+            <button data-by="name">名称</button><button data-by="size">大小</button><button data-by="type">类型</button><button data-by="modified">修改时间</button><span>属性</span><span></span>
+          </div>
+          <div id="entries"></div>
+        </div>
+      </div>
+    </div>
+    <div class="pane" id="snippets" hidden></div>
+    <div class="pane" id="transfers" hidden></div>
+  </div>
+</main>
+<footer>
+  <span id="status"></span><span id="endpoint"></span><span class="spacer"></span><span id="count"></span><span id="dimensions"></span><span>UTF-8</span>
+  <button id="toggleDock" data-i="PanelBottom" title="切换文件面板"></button>
+</footer>
+<dialog id="connection">
+  <div class="dialogTitle"><h2 data-i="Cable">新建连接</h2><button data-dismiss data-i="X" title="关闭"></button></div>
+  <div class="connectionBody">
+    <div class="profiles"><div class="tiny">已保存的连接</div><div id="saved"></div><button id="reset" data-i="Plus">新增配置</button></div>
+    <form id="sshForm" autocomplete="off">
+      <label>连接名称<input id="alias" placeholder="默认使用主机地址" maxlength="70"></label>
+      <div class="pair"><label>主机地址<input required id="host" placeholder="域名或 IP 地址" maxlength="255"></label><label>端口<input required type="number" id="port" min="1" max="65535" value="22"></label></div>
+      <label>用户名<input id="user" placeholder="用户名" required maxlength="128"></label>
+      <label>认证方式<select id="auth"><option value="password">密码</option><option value="key">私钥</option></select></label>
+      <label id="keyRow" hidden>私钥文件<div class="flex"><input id="key" readonly placeholder="选择本地密钥"><button id="choose" type="button" data-i="FolderOpen">浏览</button></div></label>
+      <label><span id="passwordLabel">密码</span><input type="password" id="password" autocomplete="new-password" placeholder="仅本次连接使用"></label>
+      <label class="checkbox"><input type="checkbox" id="capture" checked>采集 Linux 主机状态</label>
+      <label class="checkbox"><input type="checkbox" id="remember" checked>保存连接信息，不保存密码和私钥口令</label>
+      <div class="actions"><button type="button" data-dismiss>取消</button><button class="primary" data-i="Zap">连接</button></div>
+    </form>
+  </div>
+</dialog>
+<dialog id="modal"><form id="modalForm">
+  <div class="dialogTitle"><h2 id="modalTitle"></h2><button type="button" data-dismiss data-i="X" title="关闭"></button></div>
+  <div id="body"></div><div class="actions"><button type="button" data-dismiss id="cancel">取消</button><button id="ok" class="primary">确定</button></div>
+</form></dialog>
+<div id="toast" hidden></div>
+<div id="dropHint" hidden></div>
+</body></html>
