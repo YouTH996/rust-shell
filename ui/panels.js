@@ -60,7 +60,7 @@ const pendingDeletes=new Map()
 let deleteToken=0
 const profileHost=()=>$('host').value.trim().replace(/^\[(.+)\]$/,'$1')
 const sameAccount=(a,b)=>a&&b&&a.host===b.host&&a.user===b.user&&a.port===b.port
-const newPasswordId=()=>Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('')
+const randomId=()=>Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('')
 function profileError(message=''){
   $('profileError').hidden=!message
   $('profileError').textContent=message
@@ -160,6 +160,7 @@ function showProfiles(){
     if(!await modal('移除配置','<p>从本机移除此连接配置及其已存密码？已打开的会话不会断开。</p>','移除'))return
     if(!await clearPassword(p))return
     profiles.splice(+btn.dataset.remove,1)
+    removeRecent(p.profileId)
     save('profiles',profiles)
     loadProfile()
     showProfiles()
@@ -168,7 +169,7 @@ function showProfiles(){
 function openConnection(p={}){
   showProfiles()
   $('connection').showModal()
-  loadProfile(p,p.passwordId?profiles.findIndex(q=>q.passwordId===p.passwordId):profiles.findIndex(q=>sameAccount(p,q)&&q.key===p.key))
+  loadProfile(p,profiles.findIndex(q=>p.profileId?q.profileId===p.profileId&&sameAccount(p,q):p.passwordId?q.passwordId===p.passwordId:sameAccount(p,q)&&q.key===p.key))
 }
 $('connect').onclick=()=>openConnection()
 $('reset').onclick=()=>loadProfile()
@@ -189,11 +190,12 @@ $('sshForm').onsubmit=async e=>{
   if($('auth').value==='key'&&!p.key){$('choose').click();return}
   if($('remember').checked) {
     const old=profiles[editing]
+    p.profileId=old?.profileId||randomId()
     if(!p.key&&$('rememberPassword').checked){
       if(sameAccount(old,p)&&old.passwordId){
         p.passwordId=old.passwordId
         p.passwordSaved=!!old.passwordSaved
-      }else p.passwordId=newPasswordId()
+      }else p.passwordId=randomId()
       if(!p.passwordSaved&&!$('password').value){$('password').focus();return}
     }
     if(old?.passwordId&&old.passwordId!==p.passwordId){
@@ -203,6 +205,7 @@ $('sshForm').onsubmit=async e=>{
     updated[editing>=0?editing:updated.length]=p
     if(!save('profiles',updated)){profileError('无法保存连接信息，请检查本机存储或取消勾选保存。');return}
     profiles.splice(0,profiles.length,...updated)
+    if(old&&!sameAccount(p,old))removeRecent(old.profileId)
   }
   const target={...p,password:$('password').value}
   $('password').value=''

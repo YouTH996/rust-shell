@@ -1,0 +1,34 @@
+#quickToggle {width:32px;flex:none}
+#quickToggle[aria-expanded=true] {background:#e1ebff;color:var(--blue)}
+#quick {
+  position:fixed;z-index:900;width:min(448px,calc(100vw - 16px));max-height:calc(100vh - 60px);
+  display:flex;flex-direction:column;border-radius:12px;border:1px solid #d6dfec;background:white;
+  overflow:hidden;box-shadow:0 14px 42px #091b3d33,0 2px 7px #091b3d0d
+}
+.quickHead,.quickSearch,.quickGroup,.quickRow,.quickActions{display:flex;align-items:center}
+.quickHead{justify-content:space-between;padding:10px 10px 6px 17px}
+.quickHead h3{font-size:15px}
+.quickHead button{color:var(--muted)}
+.quickSearch{flex:none;gap:8px;margin:0 15px 7px;padding:0 10px;height:34px;border-radius:7px;color:var(--muted);background:var(--subtle);border:1px solid var(--edge)}
+.quickSearch:focus-within{border-color:#82acff;background:white;box-shadow:0 0 0 2px #2365de0a}
+.quickSearch input{flex:1;min-width:0;color:var(--text)}
+#quickResults{max-height:365px;min-height:0;overflow:auto;padding:0 7px 7px;overscroll-behavior:contain}
+.quickGroup{height:30px;justify-content:space-between;font-size:12px;color:var(--muted);padding:0 10px}
+.quickGroup button{height:24px;font-size:12px;color:var(--blue);margin-right:-6px}
+.quickEmpty{color:var(--muted);font-size:12px;padding:6px 10px 14px}
+.quickRow{border-radius:7px;gap:1px;padding-right:6px}
+.quickRow:hover,.quickRow:focus-within{background:var(--pale)}
+.quickRow .quickEntry{flex:1;min-width:0;justify-content:flex-start;height:51px;gap:10px;padding:0 8px 0 10px;text-align:left;color:var(--text);background:transparent}
+.quickEntry i{height:30px;width:30px;border-radius:7px;background:#edf3fe;color:var(--blue);align-items:center;justify-content:center;flex:none}
+.quickRow:hover i,.quickRow:focus-within i{background:white}
+.quickName{display:grid;flex:1;min-width:0}
+.quickName b{font-size:13px}
+.quickName small{font-size:11.5px;color:var(--muted)}
+.quickUser{max-width:86px;font-size:12.5px;color:#526580}
+.quickMode,.quickRow button:not(.quickEntry) svg{width:14px;height:14px}
+.quickMode{color:#8193ad}
+.quickRow button:not(.quickEntry){padding:0;width:26px;height:27px;color:#8695ae}
+.quickRow button:not(.quickEntry):hover{color:var(--blue);background:white}
+.quickActions{border-top:1px solid var(--edge);background:#f8fafe;justify-content:space-between;padding:8px 9px;flex:none}
+#quickNew{color:var(--blue)}
+.quickActions kbd{font:11px "Segoe UI",sans-serif;color:var(--muted);margin-left:4px}

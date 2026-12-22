@@ -188,6 +188,8 @@ fn asset(path: &str) -> Response<Cow<'static, [u8]>> {
     let data: &'static [u8] = match path {
         "/" | "/index.html" => include_bytes!("../ui/index.html"),
         "/app.js" => include_bytes!("../ui/app.js"),
+        "/quick.js" => include_bytes!("../ui/quick.js"),
+        "/quick.css" => include_bytes!("../ui/quick.css"),
         "/files.js" => include_bytes!("../ui/files.js"),
         "/context.js" => include_bytes!("../ui/context.js"),
         "/context.css" => include_bytes!("../ui/context.css"),

@@ -962,14 +962,17 @@ fn render_workbench() -> Result<()> {
     let mut folder_request = false;
     let mut folder_ui = false;
     let mut menu_ui = false;
-    let mut password_ui = false;
+    let mut quick_ui = false;
     let mut chmod_request = false;
     let mut submenu_upload = false;
     let mut drop_results = Vec::new();
     let mut start = None;
     let menu_preview = std::env::var_os("RUSTSHELL_MENU_PREVIEW").is_some();
     let password_preview = std::env::var_os("RUSTSHELL_PASSWORD_PREVIEW").is_some();
-    let path = std::env::current_dir()?.join(if password_preview {
+    let quick_preview = std::env::var_os("RUSTSHELL_QUICK_PREVIEW").is_some();
+    let path = std::env::current_dir()?.join(if quick_preview {
+        "target/quick-preview.png"
+    } else if password_preview {
         "target/password-preview.png"
     } else if menu_preview {
         "target/menu-preview.png"
@@ -992,9 +995,13 @@ fn render_workbench() -> Result<()> {
                 menu_ui = true;
                 view.evaluate_script(include_str!("../ui/password-fixture.js")).unwrap();
             } else if message=="password-ui-ok" {
-                password_ui=true;
+                view.evaluate_script(include_str!("../ui/quick-fixture.js")).unwrap();
+            } else if message=="quick-ui-ok" {
+                quick_ui=true;
                 start=Some(Instant::now());
-                if password_preview{
+                if quick_preview{
+                    view.evaluate_script("showQuickPreview()").unwrap();
+                }else if password_preview{
                     view.evaluate_script("openConnection({alias:'开发服务器',user:'dev',host:'example.test',port:22});$('rememberPassword').click()").unwrap();
                 }else if menu_preview {
                     view.evaluate_script(include_str!("../ui/menu-fixture.js"))
@@ -1055,7 +1062,7 @@ fn render_workbench() -> Result<()> {
                 }
             }
         }
-        if !captured && password_ui && start.is_some_and(|t| t.elapsed() > Duration::from_millis(900)) {
+        if !captured && quick_ui && start.is_some_and(|t| t.elapsed() > Duration::from_millis(900)) {
             captured = true;
             let sender = proxy.clone();
             // The COM stream and WebView are created on this test's UI thread.

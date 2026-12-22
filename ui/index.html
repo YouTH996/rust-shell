@@ -7,6 +7,7 @@
 <link rel="stylesheet" href="vendor/xterm.css">
 <link rel="stylesheet" href="app.css">
 <link rel="stylesheet" href="context.css">
+<link rel="stylesheet" href="quick.css">
 <script defer src="vendor/icons.js"></script>
 <script defer src="vendor/xterm.js"></script>
 <script defer src="vendor/addon-fit.js"></script>
@@ -15,13 +16,14 @@
 <script defer src="files.js"></script>
 <script defer src="panels.js"></script>
 <script defer src="context.js"></script>
+<script defer src="quick.js"></script>
 </head>
 <body>
 <header>
   <div class="brand"><i data-i="Terminal"></i>RustShell<button id="hideSide" title="收起监控面板" data-i="PanelLeftClose"></button></div>
   <button id="showSide" title="展开监控面板" data-i="PanelLeftOpen"></button>
   <div id="tabs"></div>
-  <button id="addLocal" title="新建本地终端 (Ctrl+Shift+T)" data-i="Plus"></button>
+  <button id="quickToggle" aria-haspopup="dialog" aria-expanded="false" aria-controls="quick" aria-label="快速连接" title="快速连接" data-i="Plus"></button>
   <div class="spacer"></div>
   <button class="primary" id="connect" data-i="Plus">新建连接</button>
   <button id="settings" title="设置" data-i="Settings"></button>
@@ -104,6 +106,17 @@
   <span id="status"></span><span id="endpoint"></span><span class="spacer"></span><span id="count"></span><span id="dimensions"></span><span>UTF-8</span>
   <button id="toggleDock" data-i="PanelBottom" title="切换文件面板"></button>
 </footer>
+<div id="quick" role="dialog" aria-labelledby="quickHeading" hidden>
+  <div class="quickHead"><h3 id="quickHeading" data-i="Zap">快速连接</h3>
+    <button id="quickClose" data-i="X" aria-label="关闭快速连接" title="关闭 (Esc)"></button>
+  </div>
+  <label class="quickSearch" data-i="Search"><input id="quickFilter" type="search" placeholder="搜索名称、主机或用户名" aria-label="搜索连接" autocomplete="off" spellcheck="false"></label>
+  <div id="quickResults"></div>
+  <div class="quickActions">
+    <button id="quickNew" data-i="Plus">新建 SSH 连接</button>
+    <button id="addLocal" data-i="SquareTerminal">本地终端<kbd>Ctrl+Shift+T</kbd></button>
+  </div>
+</div>
 <dialog id="connection">
   <div class="dialogTitle"><h2 data-i="Cable">新建连接</h2><button data-dismiss data-i="X" title="关闭"></button></div>
   <div class="connectionBody">

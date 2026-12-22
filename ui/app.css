@@ -46,7 +46,7 @@ header{grid-area:header;background:#f5f7fb;border-bottom:1px solid var(--edge);p
 .tab button{padding:0;width:22px;height:22px;margin-left:auto;color:#8291a8;flex:none}
 .tab button svg{width:14px}
 .tab span{font-size:13px}
-#settings svg,#addLocal svg{height:18px;width:18px}
+#settings svg,#quickToggle svg{height:18px;width:18px}
 .dot{width:7px;height:7px;display:inline-block;border-radius:100%;background:#e7a142;flex:none}
 .dot.online{background:#19b789}
 .dot.closed{background:#df6270}

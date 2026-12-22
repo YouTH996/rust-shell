@@ -176,6 +176,7 @@ window.receive=({id,kind,value})=>{
     case 'data':s.term.write(Uint8Array.from(atob(value),c=>c.charCodeAt(0)));break
     case 'ready':
       s.state='online'
+      if(s.target)recordConnection(s.target)
       if(active===s)refreshStatus();else renderTabs()
       fileRequest(s,'list',{path:''})
       break
@@ -191,7 +192,6 @@ window.receive=({id,kind,value})=>{
     default:handleFile(s,kind,value)
   }
 }
-$('addLocal').onclick=()=>start()
 $('copy').onclick=()=>copyText(active.term.getSelection())
 $('paste').onclick=async()=>{
   const s=active
@@ -278,7 +278,7 @@ $('settings').onclick=async()=>{
   const answer=modal('终端设置',`<label>字体大小<input id="font" type="number" min="11" max="26" required value="${preferences.font}"></label>
   <label>配色<select id="palette"><option value="navy">深海蓝</option><option value="black">石墨黑</option><option value="forest">松林绿</option></select></label>
   <label>光标<select id="cursor"><option value="block">方块</option><option value="bar">竖线</option><option value="underline">下划线</option></select></label>
-  <p class="tiny">RustShell 0.1.4 · Ctrl+Shift+T 新建终端 · Ctrl+Shift+F 查找</p>`,'保存')
+  <p class="tiny">RustShell 0.1.5 · Ctrl+Shift+T 新建终端 · Ctrl+Shift+F 查找</p>`,'保存')
   $('palette').value=preferences.palette
   $('cursor').value=preferences.cursor
   if(await answer){
