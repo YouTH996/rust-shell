@@ -1,4 +1,5 @@
 #![windows_subsystem = "windows"]
+mod credentials;
 mod drag;
 mod files;
 mod local;
@@ -93,6 +94,10 @@ enum Command {
     },
     Close,
     ChooseKey,
+    ForgetPassword {
+        profile: credentials::Account,
+        token: u32,
+    },
 }
 
 struct Session {
@@ -136,6 +141,12 @@ fn dispatch(sessions: &mut HashMap<u32, Session>, ui: Ui, cmd: Command) {
         Command::Close => {
             sessions.remove(&id);
         }
+        Command::ForgetPassword { profile, token } => {
+            tokio::task::spawn_blocking(move || {
+                let error = profile.forget().err().map(|e| format!("{e:#}"));
+                ui.emit("passwordForgotten", json!({"token":token,"error":error}));
+            });
+        }
         Command::ChooseKey => {
             tokio::task::spawn_blocking(move || {
                 if let Some(path) = rfd::FileDialog::new()
@@ -178,6 +189,8 @@ fn asset(path: &str) -> Response<Cow<'static, [u8]>> {
         "/" | "/index.html" => include_bytes!("../ui/index.html"),
         "/app.js" => include_bytes!("../ui/app.js"),
         "/files.js" => include_bytes!("../ui/files.js"),
+        "/context.js" => include_bytes!("../ui/context.js"),
+        "/context.css" => include_bytes!("../ui/context.css"),
         "/panels.js" => include_bytes!("../ui/panels.js"),
         "/app.css" => include_bytes!("../ui/app.css"),
         "/vendor/icons.js" => include_bytes!("../ui/vendor/icons.js"),

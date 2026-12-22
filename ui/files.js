@@ -23,6 +23,7 @@ function destinationAt(point) {
   return {error:'请拖到远程文件列表或目标文件夹'}
 }
 window.fileDrag=({phase,point,count,token})=>{
+  if(phase==='enter')dismissMenu()
   if(phase==='leave'){clearDrag();dragSession=null;return}
   if(phase==='enter'||!dragSession)dragSession=active
   if(count!==undefined)dragCount=count
@@ -62,6 +63,7 @@ function segments(s) {
 }
 function fileRequest(s,action,opts={}){
   if(s.busy||s.state!=='online')return
+  if(s===active)dismissMenu()
   s.busy=true
   s.fileError=''
   s.action=action
@@ -82,7 +84,7 @@ function fileControls(){
   $('mkdir').hidden=pane!=='files'
   $('addSnippet').hidden=pane!=='snippets'
   $('mkdir').disabled=$('uploadFolder').disabled=$('upload').disabled=blocked||!s.path
-  $('download').disabled=blocked||!s.selected||s.selected.dir
+  $('download').disabled=blocked||!s.selected||s.selected.link
   const p=s.progress
   $('count').textContent=p?.action==='upload'?'已上传 '+p.uploaded+' 个文件'+(p.total?' · 当前文件 '+Math.floor(p.done/p.total*100)+'%':''):
     s.busy?'文件操作中…':s.path?s.entries.length+' 项':''
@@ -90,6 +92,7 @@ function fileControls(){
 function handleFile(s,kind,value){
   switch(kind){
     case 'listing':
+      if(s===active)dismissMenu()
       if(s.path!==value.path) {
         if(s.goingBack)s.back.pop()
         else if(s.path)s.back.push(s.path)
@@ -105,10 +108,16 @@ function handleFile(s,kind,value){
     case 'fileError':
       s.fileError=value
       s.busy=false
+      if(s.action==='saveEdit'&&s.editing)s.editEvent={kind:'editText',value:{...s.editing,error:value}}
+      if(s.action==='importEdit'&&s.externalPath)s.editEvent={kind:'externalEdit',value:s.externalPath}
       s.goingBack=false
       if(s.progress)endTransfer(s,'失败')
       if(active===s){toast(value);renderFiles()}
       break
+    case 'fileNotice':toast(value);break
+    case 'editorChosen':
+    case 'editText':
+    case 'externalEdit':s.editEvent={kind,value};break
     case 'preview':
       if(s===active)modal('文本预览',`<div class="tiny">${esc(value.path)}</div><pre>${esc(value.text)}</pre>`,'关闭',true)
       break
@@ -139,7 +148,11 @@ function handleFile(s,kind,value){
       endTransfer(s,'完成')
       if(s.action!=='upload')toast('传输完成 · '+value.name)
       break
-    case 'fileIdle':s.busy=false;break
+    case 'fileIdle':
+      s.busy=false
+      if(s.action==='cancelEdit'||(s.action==='saveEdit'&&!s.fileError))s.editing=s.externalPath=null
+      if(s===active)resumeEditor(s)
+      break
   }
   if(s===active){fileControls();scheduleTransfers()}
 }
@@ -160,9 +173,9 @@ function renderTransfers(){
   if(active.progress)list.unshift(active.progress)
   const summary=active.lastUpload?'<div class="transferSummary">上次上传 · '+esc(active.lastUpload)+'</div>':''
   const rows=list.map(t=>`<div class="record">${icon(t.folder?'Folder':t.action==='upload'?'Upload':'Download')}
-    <div><div class="elide" title="${esc(t.name)}">${esc(t.name)}</div><div class="tiny elide" title="${esc(t.dir)}">${t.folder?'目录':t.action==='upload'?'上传':'下载'}${t.total==null?'':' · '+bytes(t.total)}${t.dir?' · '+esc(t.dir):''}</div>
+    <div><div class="elide" title="${esc(t.name)}">${esc(t.name)}</div><div class="tiny elide" title="${esc(t.dir)}">${t.folder?'目录':t.action==='upload'?'上传':t.action==='archive'?'打包传输':'下载'}${t.total==null?'':' · '+bytes(t.total)}${t.dir?' · '+esc(t.dir):''}</div>
     ${t.reason?'<div class="tiny '+(t.status==='跳过'?'skip':'failure')+'">'+esc(t.reason)+'</div>':''}</div>
-    ${t.status||(t.total==null?'准备中':bytes(t.done)+' / '+bytes(t.total))}</div>`).join('')
+    ${t.status||(t.total==null?(t.done?bytes(t.done):'准备中'):bytes(t.done)+' / '+bytes(t.total))}</div>`).join('')
   const more=active.transfers.length>limit?'<button id="olderTransfers">显示更早的记录</button>':''
   $('transfers').innerHTML=summary+(rows||'<div class="empty">当前会话暂无传输记录</div>')+more
   if(more)$('olderTransfers').onclick=()=>{active.transferLimit=limit+100;renderTransfers()}
@@ -230,7 +243,7 @@ function formatDate(time) {
 function openEntry(f) {
   const s=active,path=childPath(s,f.name)
   if(f.dir||f.link)browse(path)
-  else fileRequest(s,'preview',{path})
+  else editFile(s,f)
 }
 function renderEntries(){
   const s=active,entries=$('entries')
@@ -253,8 +266,9 @@ function renderEntries(){
       const [img,type]=describe(f)
       const row=document.createElement('div')
       row.className='fileRow'+(s.selected===f?' selected':'')
+      row.fileEntry=f
       if(f.dir)row.dataset.destination=childPath(s,f.name)
-      row.title=f.dir?'双击进入目录':'双击预览 UTF-8 文本'
+      row.title=f.dir||f.link?'双击进入目录':'双击编辑 UTF-8 文本'
       row.innerHTML=`<span>${icon(img,f.dir?'folder':'')}<span class="elide" title="${esc(f.name)}">${esc(f.name)}</span></span>
         <span>${f.dir?'—':bytes(f.size)}</span><span>${esc(type)}</span><span>${formatDate(f.modified)}</span>
         <span>${esc(f.mode)||'—'}</span><button class="rowAction" title="复制完整路径">${icon('Copy')}</button>`

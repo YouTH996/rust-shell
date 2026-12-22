@@ -1,5 +1,5 @@
 // Test only. The WebView has an IPC recorder and no active SSH backend.
-;(() => {
+;(async() => {
   const s=active
   const original={target:s.target,path:s.path,entries:s.entries,action:s.action,transfers:s.transfers,lastUpload:s.lastUpload}
   s.transfers=[]
@@ -39,7 +39,60 @@
   if(!['已创建','新建 1 个目录','跳过 1 项','保护.txt','远端已有同名项'].every(x=>records.includes(x)))throw Error('incomplete directory history')
   document.querySelector('[data-pane="files"]').click()
   window.ipc.postMessage('folder-ui-ok')
+  const show=node=>node.dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,cancelable:true,clientX:innerWidth-1,clientY:innerHeight-1}))
+  const option=(label,panel=menuRoot)=>{
+    const item=[...panel.querySelectorAll('button')].find(b=>b.textContent===label)
+    if(!item)throw Error('missing '+label)
+    return item
+  }
+  const settle=()=>new Promise(resolve=>setTimeout(resolve,45))
+  show($('entries').firstElementChild)
+  const bounds=menuRoot.getBoundingClientRect()
+  if(bounds.bottom>innerHeight||bounds.right>innerWidth||s.selected.name!=='文档')throw Error('menu position/target')
+  for(const title of ['刷新','打开','打开方式','选择文本编辑器','复制路径','下载','上传…','打包传输','新建','重命名','删除','快速删除 (rm命令)','文件权限…'])option(title)
+  if(!option('打开方式').disabled||option('下载').disabled)throw Error('directory actions')
+  option('上传…').click()
+  option('上传文件夹…',menuChild).click()
+  handleFile(s,'fileIdle',true)
+  show(document.querySelector('#tree [data-destination="/home/test/文档"]'))
+  option('文件权限…').click()
+  $('fileMode').value='4755'
+  $('fileMode').oninput()
+  document.querySelector('.modeGrid [data-bit="1"]').click()
+  if($('fileMode').value!=='4754')throw Error('octal mode')
+  $('ok').click()
+  await settle()
+  handleFile(s,'fileIdle',true)
+  show($('entries').firstElementChild)
+  option('快速删除 (rm命令)').click()
+  if(!$('ok').disabled||!$('body').textContent.includes('/home/test/文档'))throw Error('delete confirmation')
+  $('cancel').click()
+  await settle()
+  if(s.busy||$('ok').disabled)throw Error('cancel delete')
+  show($('entries'))
+  if(!option('删除').disabled||s.selected)throw Error('stale selection')
+  option('新建').click()
+  option('文件',menuChild)
+  option('文件夹',menuChild)
+  dismissMenu()
+  s.entries.push({name:'notes.txt',dir:false,mode:'0644'})
+  renderFiles()
+  show($('entries').lastElementChild)
+  option('打开方式').click()
+  option('内置文本编辑器',menuChild).click()
+  handleFile(s,'editText',{path:'/home/test/notes.txt',text:'<b>示例</b>'})
+  handleFile(s,'fileIdle',true)
+  if($('editBuffer').value!=='<b>示例</b>')throw Error('editor contents')
+  $('cancel').click()
+  await settle()
+  handleFile(s,'fileIdle',true)
   Object.assign(s,original)
   $('toast').hidden=true
   renderFiles()
-})()
+  show($('entries').firstElementChild)
+  if(!option('快速删除 (rm命令)').disabled)throw Error('local rm')
+  dismissMenu()
+  s.selected=null
+  renderFiles()
+  window.ipc.postMessage('menu-ok')
+})().catch(error=>window.ipc.postMessage('menu-failed:'+error.message+' '+error.stack))

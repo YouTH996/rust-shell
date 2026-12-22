@@ -6,6 +6,7 @@
 <title>RustShell</title>
 <link rel="stylesheet" href="vendor/xterm.css">
 <link rel="stylesheet" href="app.css">
+<link rel="stylesheet" href="context.css">
 <script defer src="vendor/icons.js"></script>
 <script defer src="vendor/xterm.js"></script>
 <script defer src="vendor/addon-fit.js"></script>
@@ -13,6 +14,7 @@
 <script defer src="app.js"></script>
 <script defer src="files.js"></script>
 <script defer src="panels.js"></script>
+<script defer src="context.js"></script>
 </head>
 <body>
 <header>
@@ -114,7 +116,13 @@
       <label id="keyRow" hidden>私钥文件<div class="flex"><input id="key" readonly placeholder="选择本地密钥"><button id="choose" type="button" data-i="FolderOpen">浏览</button></div></label>
       <label><span id="passwordLabel">密码</span><input type="password" id="password" autocomplete="new-password" placeholder="仅本次连接使用"></label>
       <label class="checkbox"><input type="checkbox" id="capture" checked>采集 Linux 主机状态</label>
-      <label class="checkbox"><input type="checkbox" id="remember" checked>保存连接信息，不保存密码和私钥口令</label>
+      <div class="saveOptions">
+        <label class="checkbox"><input type="checkbox" id="remember" checked>保存连接信息</label>
+        <label class="checkbox" id="passwordOption"><input type="checkbox" id="rememberPassword">保存密码</label>
+        <button type="button" id="forgetPassword" hidden>清除已存密码</button>
+      </div>
+      <div id="passwordHint" class="tiny" aria-live="polite"></div>
+      <div id="profileError" role="alert" hidden></div>
       <div class="actions"><button type="button" data-dismiss>取消</button><button class="primary" data-i="Zap">连接</button></div>
     </form>
   </div>

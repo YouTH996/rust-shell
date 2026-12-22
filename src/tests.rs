@@ -78,6 +78,9 @@ struct Fixture(HashMap<ChannelId, Channel<Msg>>);
 impl server::Handler for Fixture {
     type Error = anyhow::Error;
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth> {
+        if password == "invalid-test" {
+            return Ok(Auth::reject());
+        }
         assert_eq!((user, password), ("test", "fixture"));
         Ok(Auth::Accept)
     }
@@ -131,9 +134,22 @@ impl server::Handler for Fixture {
         cmd: &[u8],
         s: &mut ServerSession,
     ) -> Result<()> {
-        assert_eq!(cmd, monitor::LINUX_SAMPLE.as_bytes());
         s.channel_success(id)?;
-        s.data(id, b"H fixture\nC 1024 128\nM 512 128 0 0\n".to_vec())?;
+        // Respond with fixtures only. No shell commands execute on the test host.
+        let status = match std::str::from_utf8(cmd)? {
+            "command rm -r -- '/home/test/目录'" => 0,
+            "command rm -- '/home/test/拒绝'" => 1,
+            "command tar -czf - -C '/home/test' -- './目录'" => {
+                s.data(id, std::fs::read(data_dir().join("fixture.tar.gz"))?)?;
+                0
+            }
+            command => {
+                assert_eq!(command, monitor::LINUX_SAMPLE);
+                s.data(id, b"H fixture\nC 1024 128\nM 512 128 0 0\n".to_vec())?;
+                0
+            }
+        };
+        s.exit_status_request(id, status)?;
         s.eof(id)?;
         s.close(id)?;
         Ok(())
@@ -153,6 +169,7 @@ impl server::Handler for Fixture {
 }
 struct Directory {
     listed: bool,
+    modes: HashMap<String, u32>,
     files: HashMap<String, Vec<u8>>,
     dirs: std::collections::HashSet<String>,
     links: std::collections::HashSet<String>,
@@ -161,6 +178,7 @@ impl Default for Directory {
     fn default() -> Self {
         Self {
             listed: false,
+            modes: HashMap::new(),
             files: HashMap::from([("/home/test/已存在.txt".into(), b"original".to_vec())]),
             dirs: ["/", "/home", "/home/test"]
                 .into_iter()
@@ -201,15 +219,74 @@ impl russh_sftp::server::Handler for Directory {
             handle: path.into(),
         })
     }
-    async fn readdir(&mut self, id: u32, _: SftpHandle) -> Result<Name, StatusCode> {
+    async fn readdir(&mut self, id: u32, handle: SftpHandle) -> Result<Name, StatusCode> {
         if self.listed {
             return Err(StatusCode::Eof);
         }
         self.listed = true;
-        Ok(Name {
-            id,
-            files: vec![File::dummy("测试.txt")],
-        })
+        let dir = std::str::from_utf8(handle.as_bytes()).unwrap();
+        let paths = self
+            .files
+            .keys()
+            .chain(&self.dirs)
+            .chain(&self.links)
+            .filter(|p| p.rsplit_once('/').is_some_and(|(parent, _)| parent == dir))
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut files = Vec::new();
+        for path in paths {
+            let mut item = File::dummy(path.rsplit('/').next().unwrap());
+            item.attrs = self.lstat(id, path).await?.attrs;
+            files.push(item);
+        }
+        if files.is_empty() {
+            return Err(StatusCode::Eof);
+        }
+        Ok(Name { id, files })
+    }
+    async fn setstat(
+        &mut self,
+        id: u32,
+        path: String,
+        attrs: FileAttributes,
+    ) -> Result<Status, StatusCode> {
+        if !self.exists(&path) {
+            return Err(StatusCode::NoSuchFile);
+        }
+        self.modes.insert(path.clone(), attrs.permissions.unwrap());
+        self.close(id, path.into()).await
+    }
+    async fn rename(&mut self, id: u32, from: String, to: String) -> Result<Status, StatusCode> {
+        if self.exists(&to) {
+            return Err(StatusCode::Failure);
+        }
+        let contents = self.files.remove(&from).ok_or(StatusCode::NoSuchFile)?;
+        self.files.insert(to.clone(), contents);
+        if let Some(mode) = self.modes.remove(&from) {
+            self.modes.insert(to.clone(), mode);
+        }
+        self.close(id, to.into()).await
+    }
+    async fn remove(&mut self, id: u32, path: String) -> Result<Status, StatusCode> {
+        if self.files.remove(&path).is_none() && !self.links.remove(&path) {
+            return Err(StatusCode::NoSuchFile);
+        }
+        self.modes.remove(&path);
+        self.close(id, path.into()).await
+    }
+    async fn rmdir(&mut self, id: u32, path: String) -> Result<Status, StatusCode> {
+        let prefix = format!("{path}/");
+        if self
+            .files
+            .keys()
+            .chain(&self.dirs)
+            .chain(&self.links)
+            .any(|p| p.starts_with(&prefix))
+            || !self.dirs.remove(&path)
+        {
+            return Err(StatusCode::Failure);
+        }
+        self.close(id, path.into()).await
     }
     async fn mkdir(
         &mut self,
@@ -278,7 +355,11 @@ impl russh_sftp::server::Handler for Directory {
             return Err(StatusCode::NoSuchFile);
         };
         let attrs = FileAttributes {
-            permissions: Some(mode),
+            permissions: Some(
+                self.modes
+                    .get(&path)
+                    .map_or(mode, |perm| (mode & !0o7777) | perm),
+            ),
             size: Some(len),
             ..Default::default()
         };
@@ -337,7 +418,11 @@ async fn dropped_files_skip_conflicts_keep_current_directory() -> Result<()> {
     let (tx, rx) = mpsc::unbounded_channel();
     tx.send(request)?;
     drop(tx);
-    timeout(Duration::from_secs(8), files::worker(ui, Some(sftp), rx)).await?;
+    timeout(
+        Duration::from_secs(8),
+        files::worker(ui, Some(sftp), rx, None),
+    )
+    .await?;
     let mut results = Vec::new();
     while let Some(event) = events.recv().await {
         results.push(event);
@@ -498,6 +583,206 @@ async fn sftp_binary_roundtrip_and_overwrite_guard() -> Result<()> {
 }
 
 #[tokio::test]
+async fn sftp_context_actions_and_edit_conflict() -> Result<()> {
+    use files::{
+        actions::{Change::*, apply},
+        editor::{Choice, Document},
+    };
+    let (client, server) = tokio::io::duplex(256 * 1024);
+    russh_sftp::server::run(server, Directory::default()).await;
+    let s = russh_sftp::client::SftpSession::new(client).await?;
+    let (ui, mut events) = capture();
+    let dir = "/home/test";
+    let change = |name, op| apply(Some(&s), None, dir, name, op);
+    change("空文件", Create).await?;
+    assert!(change("空文件", Create).await.is_err());
+    assert!(
+        change(
+            "空文件",
+            Rename {
+                to: "已存在.txt".into()
+            }
+        )
+        .await
+        .is_err()
+    );
+    change(
+        "空文件",
+        Rename {
+            to: "new.txt".into(),
+        },
+    )
+    .await?;
+    change("new.txt", Chmod { mode: 0o640 }).await?;
+    assert!(change("new.txt", Chmod { mode: 0o10000 }).await.is_err());
+    let path = "/home/test/new.txt";
+    let mut doc = Document::default();
+    let mut concurrent = Document::default();
+    for d in [&mut doc, &mut concurrent] {
+        d.open(&ui, Some(&s), dir, "new.txt", Choice::Builtin)
+            .await?;
+        assert_eq!(events.recv().await.unwrap()["value"]["text"], "");
+    }
+    doc.save(Some(&s), "已修改".into()).await?;
+    assert!(concurrent.save(Some(&s), "冲突".into()).await.is_err());
+    assert_eq!(s.read(path).await?, "已修改".as_bytes());
+    assert_eq!(
+        s.symlink_metadata(path).await?.permissions.unwrap() & 0o7777,
+        0o640
+    );
+    assert_eq!(s.read_dir(dir).await?.count(), 2);
+    let delete = |p: &str| Delete {
+        confirmed: p.into(),
+        fast: false,
+        directory: false,
+    };
+    assert!(change("new.txt", delete("/wrong")).await.is_err());
+    change("new.txt", delete(path)).await?;
+    assert!(s.symlink_metadata(path).await.is_err());
+    assert_eq!(s.read("/home/test/已存在.txt").await?, b"original");
+    Ok(())
+}
+
+#[tokio::test]
+async fn folder_download_and_postorder_delete() -> Result<()> {
+    use files::actions::{Change, apply, download_folder};
+    let (client, server) = tokio::io::duplex(256 * 1024);
+    let mut remote = Directory::default();
+    let root = "/home/test/目录";
+    remote.dirs.extend([
+        root.to_owned(),
+        format!("{root}/空目录"),
+        format!("{root}/child"),
+    ]);
+    remote
+        .files
+        .insert(format!("{root}/child/test"), b"nested".to_vec());
+    remote.links.insert("/home/test/link".into());
+    russh_sftp::server::run(server, remote).await;
+    let s = russh_sftp::client::SftpSession::new(client).await?;
+    let (ui, _) = capture();
+    let local = data_dir().join("下载目录");
+    assert_eq!(
+        download_folder(&ui, &s, root.into(), local.clone()).await?,
+        1
+    );
+    assert!(local.join("空目录").is_dir());
+    assert_eq!(std::fs::read(local.join("child/test"))?, b"nested");
+    assert!(download_folder(&ui, &s, root.into(), local).await.is_err());
+    for (name, directory) in [("目录", true), ("link", false)] {
+        apply(
+            Some(&s),
+            None,
+            "/home/test",
+            name,
+            Change::Delete {
+                confirmed: format!("/home/test/{name}"),
+                fast: false,
+                directory,
+            },
+        )
+        .await?;
+    }
+    assert!(s.symlink_metadata(root).await.is_err());
+    assert_eq!(s.read_dir("/home/test").await?.count(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_context_actions_and_ssh_archive_stream() -> Result<()> {
+    use files::{
+        actions::{Change::*, apply},
+        editor::{Choice, Document},
+        pack,
+    };
+    let (ui, _) = capture();
+    let dir = data_dir();
+    let path = dir.to_str().unwrap();
+    let folder = dir.join("目录");
+    std::fs::create_dir(&folder)?;
+    let local = |name, op| apply(None, None, folder.to_str().unwrap(), name, op);
+    local("sample", Create).await?;
+    local(
+        "sample",
+        Rename {
+            to: "notes.txt".into(),
+        },
+    )
+    .await?;
+    let file = folder.join("notes.txt");
+    std::fs::write(&file, b"old\r\n")?;
+    local("notes.txt", Readonly { enabled: true }).await?;
+    assert!(file.metadata()?.permissions().readonly());
+    local("notes.txt", Readonly { enabled: false }).await?;
+    let mut doc = Document::default();
+    doc.open(
+        &ui,
+        None,
+        folder.to_str().unwrap(),
+        "notes.txt",
+        Choice::Builtin,
+    )
+    .await?;
+    doc.save(None, "local\n".into()).await?;
+    assert_eq!(std::fs::read(file)?, b"local\r\n");
+    let fixture = dir.join("fixture.tar.gz");
+    pack::create(&ui, None, path, "目录", &fixture).await?;
+    assert!(
+        pack::create(&ui, None, path, "目录", &fixture)
+            .await
+            .is_err()
+    );
+    apply(
+        None,
+        None,
+        path,
+        "目录",
+        Delete {
+            confirmed: folder.to_string_lossy().into(),
+            directory: true,
+            fast: false,
+        },
+    )
+    .await?;
+    assert!(!folder.exists());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let config = server::Config {
+        keys: vec![PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?],
+        ..Default::default()
+    };
+    let task = tokio::spawn(async move {
+        let (sock, _) = listener.accept().await.unwrap();
+        server::run_stream(Arc::new(config), sock, Fixture::default())
+            .await
+            .unwrap()
+            .await
+    });
+    let (trust, answer) = oneshot::channel();
+    trust.send(true).unwrap();
+    let target = serde_json::from_value(
+        json!({"host":"127.0.0.1","port":port,"user":"test","password":"fixture","key":"","monitor":false}),
+    )?;
+    let handle = ssh::login(&ui, target, answer).await?;
+    let received = dir.join("received.tar.gz");
+    timeout(Duration::from_secs(10), async {
+        pack::remove(&handle, "/home/test", "目录", true).await?;
+        assert!(
+            pack::remove(&handle, "/home/test", "拒绝", false)
+                .await
+                .is_err()
+        );
+        pack::create(&ui, Some(&handle), "/home/test", "目录", &received).await?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    assert_eq!(std::fs::read(received)?, std::fs::read(fixture)?);
+    task.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn ssh_loopback_pty_sftp_and_metrics() -> Result<()> {
     loopback(String::new()).await
 }
@@ -510,6 +795,54 @@ async fn ssh_loopback_key_login() -> Result<()> {
     let result = loopback(path.to_string_lossy().into_owned()).await;
     std::fs::remove_file(path)?;
     result
+}
+
+#[tokio::test]
+async fn login_saves_only_accepted_password_and_can_reuse_it() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let config = Arc::new(server::Config {
+        keys: vec![PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?],
+        ..Default::default()
+    });
+    let server = tokio::spawn(async move {
+        while let Ok((sock, _)) = listener.accept().await {
+            let cfg = config.clone();
+            tokio::spawn(async move {
+                if let Ok(session) = server::run_stream(cfg, sock, Fixture::default()).await {
+                    let _ = session.await;
+                }
+            });
+        }
+    });
+    let profile = json!({"host":"127.0.0.1","port":port,"user":"test","passwordId":format!("{:032x}",rand::random::<u128>()),"key":"","monitor":false});
+    let account: credentials::Account = serde_json::from_value(profile.clone())?;
+    let slot = account.slot()?.unwrap();
+    let (ui, mut events) = capture();
+    let result = timeout(Duration::from_secs(15), async {
+        for (password, ok) in [("fixture", true), ("invalid-test", false), ("", true)] {
+            let mut data = profile.clone();
+            data["password"] = json!(password);
+            let (trust, answer) = oneshot::channel();
+            trust.send(true).unwrap();
+            let outcome = ssh::login(&ui, serde_json::from_value(data)?, answer).await;
+            assert_eq!(outcome.is_ok(), ok);
+            assert_eq!(slot.read()?.unwrap().as_str(), "fixture");
+        }
+        let mut wrote = 0;
+        while let Ok(event) = events.try_recv() {
+            assert!(!event.to_string().contains("fixture"));
+            if event["kind"] == "passwordSaved" {
+                wrote += 1;
+            }
+        }
+        assert_eq!(wrote, 1);
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
+    server.abort();
+    account.forget()?;
+    result?
 }
 
 async fn loopback(identity: String) -> Result<()> {
@@ -563,7 +896,7 @@ async fn loopback(identity: String) -> Result<()> {
                     echo = true
                 }
                 "listing" => {
-                    assert_eq!(value["entries"][0]["name"], "测试.txt");
+                    assert_eq!(value["entries"][0]["name"], "已存在.txt");
                     files = true
                 }
                 "stats" => {
@@ -628,9 +961,21 @@ fn render_workbench() -> Result<()> {
     let mut rendered = false;
     let mut folder_request = false;
     let mut folder_ui = false;
+    let mut menu_ui = false;
+    let mut password_ui = false;
+    let mut chmod_request = false;
+    let mut submenu_upload = false;
     let mut drop_results = Vec::new();
     let mut start = None;
-    let path = std::env::current_dir()?.join("target/ui-smoke.png");
+    let menu_preview = std::env::var_os("RUSTSHELL_MENU_PREVIEW").is_some();
+    let password_preview = std::env::var_os("RUSTSHELL_PASSWORD_PREVIEW").is_some();
+    let path = std::env::current_dir()?.join(if password_preview {
+        "target/password-preview.png"
+    } else if menu_preview {
+        "target/menu-preview.png"
+    } else {
+        "target/ui-smoke.png"
+    });
     events.run_return(|event, _, flow| {
         *flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(100));
         if let Event::UserEvent(message) = event {
@@ -643,9 +988,29 @@ fn render_workbench() -> Result<()> {
                 rendered = true;
             } else if message == "folder-ui-ok" {
                 folder_ui = true;
+            } else if message == "menu-ok" {
+                menu_ui = true;
+                view.evaluate_script(include_str!("../ui/password-fixture.js")).unwrap();
+            } else if message=="password-ui-ok" {
+                password_ui=true;
+                start=Some(Instant::now());
+                if password_preview{
+                    view.evaluate_script("openConnection({alias:'开发服务器',user:'dev',host:'example.test',port:22});$('rememberPassword').click()").unwrap();
+                }else if menu_preview {
+                    view.evaluate_script(include_str!("../ui/menu-fixture.js"))
+                        .unwrap();
+                    start = Some(Instant::now());
+                }
+            } else if let Some(err) = message.strip_prefix("menu-failed:") {
+                panic!("{err}");
             } else {
                 let request: Request = serde_json::from_str(&message).unwrap();
                 match request.command {
+                    Command::ForgetPassword {profile,token}=>{
+                        assert_eq!(profile.host,"example.test");
+                        assert!(profile.slot().unwrap().is_some());
+                        view.evaluate_script(&format!("receive({})",json!({"id":0,"kind":"passwordForgotten","value":{"token":token,"error":null}}))).unwrap();
+                    }
                     Command::Start { .. } if start.is_none() => {
                         view.evaluate_script(include_str!("../ui/fixture.js"))
                             .unwrap();
@@ -664,14 +1029,33 @@ fn render_workbench() -> Result<()> {
                             files::Request::Upload {
                                 folders: true,
                                 path,
+                                ..
                             },
                     } if path == "/home/test" => folder_request = true,
+                    Command::Files {
+                        request:
+                            files::Request::Upload {
+                                folders: true,
+                                path,
+                                current: Some(current),
+                            },
+                    } if path == "/home/test/文档" && current == "/home/test" => {
+                        submenu_upload = true
+                    }
+                    Command::Files {
+                        request:
+                            files::Request::Manage {
+                                path,
+                                name,
+                                change: files::actions::Change::Chmod { mode: 0o4754 },
+                            },
+                    } if path == "/home/test" && name == "文档" => chmod_request = true,
                     Command::FileDrop { token, path, .. } => drop_results.push((token, path)),
                     _ => {}
                 }
             }
         }
-        if !captured && start.is_some_and(|t| t.elapsed() > Duration::from_millis(900)) {
+        if !captured && password_ui && start.is_some_and(|t| t.elapsed() > Duration::from_millis(900)) {
             captured = true;
             let sender = proxy.clone();
             // The COM stream and WebView are created on this test's UI thread.
@@ -714,6 +1098,10 @@ fn render_workbench() -> Result<()> {
     assert!(
         folder_ui && folder_request,
         "folder_ui={folder_ui}, folder_request={folder_request}"
+    );
+    assert!(
+        menu_ui && submenu_upload && chmod_request,
+        "menu={menu_ui}, upload={submenu_upload}, chmod={chmod_request}"
     );
     assert_eq!(
         drop_results,

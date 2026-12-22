@@ -56,8 +56,88 @@ function drawChart(values){
 
 const profiles=read('profiles',[])
 let editing=-1
+const pendingDeletes=new Map()
+let deleteToken=0
+const profileHost=()=>$('host').value.trim().replace(/^\[(.+)\]$/,'$1')
+const sameAccount=(a,b)=>a&&b&&a.host===b.host&&a.user===b.user&&a.port===b.port
+const newPasswordId=()=>Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('')
+function profileError(message=''){
+  $('profileError').hidden=!message
+  $('profileError').textContent=message
+}
+function finishForgetting({token,error}){
+  const finish=pendingDeletes.get(token)
+  pendingDeletes.delete(token)
+  finish?.(error)
+}
+function eraseCredential({host,user,port,passwordId}){
+  return new Promise(resolve=>{
+    const token=++deleteToken
+    pendingDeletes.set(token,resolve)
+    post(null,'forgetPassword',{profile:{host,user,port,passwordId},token})
+  })
+}
+async function clearPassword(profile){
+  if(!profile?.passwordId)return true
+  const dialog=$('connection')
+  dialog.inert=true
+  const error=await eraseCredential(profile)
+  dialog.inert=false
+  if(error){profileError(error);return false}
+  delete profile.passwordId
+  delete profile.passwordSaved
+  save('profiles',profiles)
+  return true
+}
+function passwordResult(s,kind,value){
+  if(kind==='passwordError'){toast(value);return}
+  const p=profiles.find(p=>p.passwordId&&p.passwordId===s.target?.passwordId&&sameAccount(p,s.target))
+  if(!p){
+    // The profile may have been removed while SSH was authenticating.
+    if(kind==='passwordSaved'&&s.target?.passwordId)eraseCredential(s.target).then(err=>{if(err)toast(err)})
+    return
+  }
+  p.passwordSaved=kind==='passwordSaved'
+  save('profiles',profiles)
+  if($('connection').open&&profiles[editing]===p)passwordOptions()
+  if(p.passwordSaved)toast('密码已保存到 Windows 凭据管理器')
+}
+function passwordOptions(){
+  const p=profiles[editing],key=$('auth').value==='key',remember=$('remember').checked
+  const match=sameAccount(p,{host:profileHost(),user:$('user').value.trim(),port:+$('port').value})
+  const available=match&&p.passwordSaved&&p.passwordId
+  const box=$('rememberPassword')
+  $('passwordOption').hidden=key
+  box.disabled=key||!remember
+  if(box.disabled)box.checked=false
+  $('forgetPassword').hidden=!available||key
+  const reuse=available&&box.checked
+  const reenter=available&&!reuse&&!key
+  $('password').placeholder=reuse?'已保存，留空使用原密码，输入可更新':box.checked?'输入要保存的密码':reenter?'请重新输入本次连接的密码':'仅本次连接使用'
+  $('password').required=!!(reenter||(box.checked&&!reuse))
+  $('passwordHint').textContent=remember&&p?.passwordSaved&&!reuse?'保存此配置时将移除原密码。':
+    key?'私钥口令仅用于本次连接。':!remember?'仅本次连接使用，不修改已保存的配置。':
+    box.checked?'认证成功后，密码将保存到本机 Windows 凭据管理器。':'不保存密码，仅用于本次连接。'
+}
+for(const id of ['host','port','user'])$(id).addEventListener('input',()=>{
+  if(profiles[editing]?.passwordId)$('rememberPassword').checked=false
+  passwordOptions()
+})
+$('remember').onchange=$('rememberPassword').onchange=passwordOptions
+$('forgetPassword').onclick=async()=>{
+  const p=profiles[editing]
+  if(!p?.passwordId||!await modal('清除已存密码','<p>移除此连接在 Windows 凭据管理器中的密码？连接配置会保留。</p>','清除'))return
+  if(await clearPassword(p)){
+    $('rememberPassword').checked=false
+    $('password').value=''
+    profileError()
+    passwordOptions()
+    $('password').focus()
+  }
+}
 function loadProfile(item={},index=-1) {
   editing=index
+  profileError()
   $('alias').value=item.alias||''
   $('host').value=item.host||''
   $('port').value=item.port||22
@@ -68,13 +148,17 @@ function loadProfile(item={},index=-1) {
   $('capture').checked=item.monitor??true
   $('remember').checked=true
   $('auth').onchange()
+  $('rememberPassword').checked=!!profiles[index]?.passwordSaved
+  passwordOptions()
   $(item.host?'password':'host').focus()
 }
 function showProfiles(){
   $('saved').innerHTML=profiles.map((p,i)=>`<div class="profile"><button data-load="${i}" title="${esc(p.user+'@'+p.host)}">${icon('Server')}<span class="elide">${esc(p.alias||p.host)}</span></button><button title="移除配置" data-remove="${i}">${icon('X')}</button></div>`).join('')||'<div class="tiny">暂无已保存的连接</div>'
   for(const btn of all('[data-load]'))btn.onclick=()=>loadProfile(profiles[btn.dataset.load],+btn.dataset.load)
   for(const btn of all('[data-remove]'))btn.onclick=async()=>{
-    if(!await modal('移除配置','<p>从本机移除此连接配置？已打开的会话不会断开。</p>','移除'))return
+    const p=profiles[btn.dataset.remove]
+    if(!await modal('移除配置','<p>从本机移除此连接配置及其已存密码？已打开的会话不会断开。</p>','移除'))return
+    if(!await clearPassword(p))return
     profiles.splice(+btn.dataset.remove,1)
     save('profiles',profiles)
     loadProfile()
@@ -84,7 +168,7 @@ function showProfiles(){
 function openConnection(p={}){
   showProfiles()
   $('connection').showModal()
-  loadProfile(p,profiles.findIndex(q=>q.host===p.host&&q.port===p.port&&q.user===p.user))
+  loadProfile(p,p.passwordId?profiles.findIndex(q=>q.passwordId===p.passwordId):profiles.findIndex(q=>sameAccount(p,q)&&q.key===p.key))
 }
 $('connect').onclick=()=>openConnection()
 $('reset').onclick=()=>loadProfile()
@@ -93,17 +177,32 @@ $('auth').onchange=()=>{
   $('keyRow').hidden=$('auth').value!=='key'
   $('passwordLabel').textContent=$('keyRow').hidden?'密码':'私钥口令（可选）'
   $('password').value=''
+  $('rememberPassword').checked=false
+  passwordOptions()
 }
 $('connection').onclose=()=>{$('password').value=''}
-$('sshForm').onsubmit=e=>{
+$('sshForm').onsubmit=async e=>{
   e.preventDefault()
-  const p={alias:$('alias').value.trim(),host:$('host').value.trim().replace(/^\[(.+)\]$/,'$1'),port:+$('port').value,user:$('user').value.trim(),monitor:$('capture').checked,key:$('auth').value==='key'?$('key').value:''}
+  profileError()
+  const p={alias:$('alias').value.trim(),host:profileHost(),port:+$('port').value,user:$('user').value.trim(),monitor:$('capture').checked,key:$('auth').value==='key'?$('key').value:''}
   if(!p.host||/[\s/@]/.test(p.host)||!p.user){$('host').focus();return}
   if($('auth').value==='key'&&!p.key){$('choose').click();return}
   if($('remember').checked) {
-    if(editing>=0) profiles[editing]=p
-    else profiles.push(p)
-    save('profiles',profiles)
+    const old=profiles[editing]
+    if(!p.key&&$('rememberPassword').checked){
+      if(sameAccount(old,p)&&old.passwordId){
+        p.passwordId=old.passwordId
+        p.passwordSaved=!!old.passwordSaved
+      }else p.passwordId=newPasswordId()
+      if(!p.passwordSaved&&!$('password').value){$('password').focus();return}
+    }
+    if(old?.passwordId&&old.passwordId!==p.passwordId){
+      if(!await clearPassword(old)||!$('connection').open)return
+    }
+    const updated=profiles.slice()
+    updated[editing>=0?editing:updated.length]=p
+    if(!save('profiles',updated)){profileError('无法保存连接信息，请检查本机存储或取消勾选保存。');return}
+    profiles.splice(0,profiles.length,...updated)
   }
   const target={...p,password:$('password').value}
   $('password').value=''

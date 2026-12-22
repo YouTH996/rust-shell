@@ -58,7 +58,7 @@ pub async fn run(ui: Ui, size: Size, mut commands: Commands) -> Result<()> {
         }
     });
     let (tx, rx) = mpsc::unbounded_channel();
-    let files = files::worker(ui, None, rx);
+    let files = files::worker(ui, None, rx, None);
     tokio::pin!(files);
     let mut timer = tokio::time::interval(std::time::Duration::from_millis(300));
     loop {

@@ -23,15 +23,14 @@ use zeroize::Zeroizing;
 
 #[derive(Deserialize)]
 pub struct Target {
-    host: String,
-    port: u16,
-    user: String,
+    #[serde(flatten)]
+    account: crate::credentials::Account,
     key: String,
     password: String,
     monitor: bool,
 }
 
-struct Client {
+pub(crate) struct Client {
     endpoint: String,
     ui: Ui,
     approval: Option<oneshot::Receiver<bool>>,
@@ -81,18 +80,28 @@ impl client::Handler for Client {
     }
 }
 
-type Handle = client::Handle<Client>;
+pub(crate) type Handle = client::Handle<Client>;
 
-async fn login(ui: &Ui, target: Target, verify: oneshot::Receiver<bool>) -> Result<Handle> {
+pub(crate) async fn login(
+    ui: &Ui,
+    target: Target,
+    verify: oneshot::Receiver<bool>,
+) -> Result<Handle> {
     let Target {
-        host,
-        port,
-        user,
+        account,
         key,
         password,
         ..
     } = target;
-    let password = Zeroizing::new(password);
+    let mut password = Zeroizing::new(password);
+    let slot = if key.is_empty() {
+        account.slot()?
+    } else {
+        None
+    };
+    let crate::credentials::Account {
+        host, port, user, ..
+    } = account;
     ensure!(
         !host.is_empty() && !user.is_empty() && port > 0,
         "请填写主机、端口和用户名"
@@ -120,11 +129,24 @@ async fn login(ui: &Ui, target: Target, verify: oneshot::Receiver<bool>) -> Resu
     )
     .await
     .context("握手或主机验证超时")??;
+    // Never obtain a stored password until SSH has verified the server key.
+    let supplied = !password.is_empty();
+    if let Some(slot) = &slot
+        && !supplied
+    {
+        match slot.read()? {
+            Some(saved) => password = saved,
+            None => {
+                ui.emit("passwordMissing", true);
+                bail!("找不到已保存的密码，请重新输入")
+            }
+        }
+    }
     let auth = timeout(Duration::from_secs(30), async {
         if key.is_empty() {
             Ok::<_, anyhow::Error>(
                 handle
-                    .authenticate_password(user, password.as_str())
+                    .authenticate_password(user.as_str(), password.as_str())
                     .await?,
             )
         } else {
@@ -132,13 +154,24 @@ async fn login(ui: &Ui, target: Target, verify: oneshot::Receiver<bool>) -> Resu
             let secret = load_secret_key(key, pass).context("无法读取私钥，请检查格式和口令")?;
             let alg = handle.best_supported_rsa_hash().await?.flatten();
             Ok(handle
-                .authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(secret), alg))
+                .authenticate_publickey(
+                    user.as_str(),
+                    PrivateKeyWithHashAlg::new(Arc::new(secret), alg),
+                )
                 .await?)
         }
     })
     .await
     .context("认证超时")??;
     ensure!(auth.success(), "认证失败，请检查用户名和凭据");
+    if let Some(slot) = slot
+        && supplied
+    {
+        match slot.write(&user, &password) {
+            Ok(()) => ui.emit("passwordSaved", true),
+            Err(err) => ui.emit("passwordError", format!("已连接，但密码未能保存 · {err:#}")),
+        }
+    }
     Ok(handle)
 }
 
@@ -183,7 +216,7 @@ async fn file_service(
     })
     .await
     .context("SFTP 启动超时")??;
-    files::worker(ui.clone(), Some(sftp), rx).await;
+    files::worker(ui.clone(), Some(sftp), rx, Some(handle)).await;
     Ok(())
 }
 

@@ -1,3 +1,6 @@
+pub(crate) mod actions;
+pub(crate) mod editor;
+pub(crate) mod pack;
 mod upload;
 use crate::{Ui, local};
 use anyhow::{Context, Result, ensure};
@@ -24,11 +27,32 @@ pub enum Request {
         path: String,
         name: String,
     },
+    Manage {
+        path: String,
+        name: String,
+        change: actions::Change,
+    },
+    Edit {
+        path: String,
+        name: String,
+        editor: editor::Choice,
+    },
+    PickEditor,
+    ImportEdit,
+    SaveEdit {
+        text: String,
+    },
+    CancelEdit,
+    Archive {
+        path: String,
+        name: String,
+    },
     Preview {
         path: String,
     },
     Upload {
         path: String,
+        current: Option<String>,
         #[serde(default)]
         folders: bool,
     },
@@ -75,6 +99,7 @@ fn join(dir: &str, name: &str, remote: bool) -> Result<String> {
     if remote {
         Ok(format!("{}/{}", dir.trim_end_matches('/'), name))
     } else {
+        actions::windows_name(name)?;
         Ok(Path::new(dir).join(name).to_string_lossy().into_owned())
     }
 }
@@ -227,9 +252,37 @@ pub(super) async fn upload_batch(
     Ok(())
 }
 
-async fn perform(ui: &Ui, sftp: Option<&SftpSession>, req: Request) -> Result<()> {
+async fn perform(
+    ui: &Ui,
+    sftp: Option<&SftpSession>,
+    req: Request,
+    ssh: Option<&crate::ssh::Handle>,
+    edit: &mut editor::Document,
+) -> Result<()> {
     match req {
         Request::List { path } => ui.emit("listing", list(sftp, path).await?),
+        Request::Manage { path, name, change } => {
+            let result = actions::apply(sftp, ssh, &path, &name, change).await;
+            if let Ok(listing) = list(sftp, path).await {
+                ui.emit("listing", listing)
+            }
+            ui.emit("fileNotice", result?);
+        }
+        Request::Archive { path, name } => pack::save(ui, sftp, ssh, &path, &name).await?,
+        Request::Edit { path, name, editor } => edit.open(ui, sftp, &path, &name, editor).await?,
+        Request::PickEditor => editor::pick(ui).await?,
+        Request::ImportEdit => edit.import(ui).await?,
+        Request::SaveEdit { text } => {
+            let dir = edit.save(sftp, text).await?;
+            match list(sftp, dir).await {
+                Ok(listing) => {
+                    ui.emit("listing", listing);
+                    ui.emit("fileNotice", "文件已保存");
+                }
+                Err(err) => ui.emit("fileNotice", format!("文件已保存，目录刷新失败 · {err}")),
+            }
+        }
+        Request::CancelEdit => *edit = editor::Document::default(),
         Request::Mkdir { path, name } => {
             let dest = join(&path, &name, sftp.is_some())?;
             if let Some(s) = sftp {
@@ -264,7 +317,11 @@ async fn perform(ui: &Ui, sftp: Option<&SftpSession>, req: Request) -> Result<()
             let text = String::from_utf8(buf).context("仅支持 UTF-8 文本")?;
             ui.emit("preview", json!({"path":path,"text":text}));
         }
-        Request::Upload { path, folders } => {
+        Request::Upload {
+            path,
+            folders,
+            current,
+        } => {
             let s = sftp.context("请先连接 SSH")?;
             let Some(sources) = tokio::task::spawn_blocking(move || {
                 let dialog = rfd::FileDialog::new();
@@ -278,7 +335,7 @@ async fn perform(ui: &Ui, sftp: Option<&SftpSession>, req: Request) -> Result<()
             else {
                 return Ok(());
             };
-            upload_batch(ui, s, sources, path.clone(), path).await?;
+            upload_batch(ui, s, sources, path.clone(), current.unwrap_or(path)).await?;
         }
         Request::Dropped {
             path,
@@ -290,7 +347,22 @@ async fn perform(ui: &Ui, sftp: Option<&SftpSession>, req: Request) -> Result<()
         Request::Download { path } => {
             let s = sftp.context("请先连接 SSH")?;
             let name = path.rsplit('/').next().unwrap_or_default().to_string();
-            valid_name(&name)?;
+            actions::windows_name(&name)?;
+            let kind = s.symlink_metadata(path.as_str()).await?.file_type();
+            if kind.is_dir() {
+                let root = tokio::task::spawn_blocking(|| {
+                    rfd::FileDialog::new()
+                        .set_title("选择下载位置，将保留整个文件夹")
+                        .pick_folder()
+                })
+                .await?;
+                if let Some(root) = root {
+                    let files = actions::download_folder(ui, s, path, root.join(name)).await?;
+                    ui.emit("fileNotice", format!("目录下载完成，共 {files} 个文件"));
+                }
+                return Ok(());
+            }
+            ensure!(kind.is_file(), "仅支持下载普通文件和目录");
             let suggested = name.clone();
             let Some(dst) = tokio::task::spawn_blocking(move || {
                 rfd::FileDialog::new()
@@ -312,9 +384,11 @@ pub async fn worker(
     ui: Ui,
     sftp: Option<SftpSession>,
     mut requests: mpsc::UnboundedReceiver<Request>,
+    ssh: Option<&crate::ssh::Handle>,
 ) {
+    let mut edit = editor::Document::default();
     while let Some(req) = requests.recv().await {
-        if let Err(e) = perform(&ui, sftp.as_ref(), req).await {
+        if let Err(e) = perform(&ui, sftp.as_ref(), req, ssh, &mut edit).await {
             ui.emit("fileError", format!("{e:#}"));
         }
         ui.emit("fileIdle", true);

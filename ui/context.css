@@ -1,0 +1,20 @@
+.fileMenu {
+  position:fixed;z-index:1000;width:max-content;min-width:192px;max-width:min(310px,96vw);
+  padding:5px;max-height:calc(100vh - 12px);overflow:auto;background:white;border:1px solid #d8e0ec;
+  border-radius:9px;box-shadow:0 8px 26px #162e5426,0 2px 4px #1127470f
+}
+.fileMenu button {width:100%;height:27px;justify-content:flex-start;gap:10px;font-size:13px;color:var(--text);border-radius:5px;padding:0 9px}
+.fileMenu button svg {width:15px;height:15px;color:var(--muted)}
+.fileMenu .arrow {margin-left:auto;width:13px}
+.fileMenu button:is(:enabled:hover,:focus-visible,.expanded) {background:var(--pale);color:var(--blue)}
+.fileMenu button:is(:enabled:hover,:focus-visible,.expanded) svg {color:inherit}
+.fileMenu button.danger:is(:enabled:hover,:focus-visible){background:#fff0ef;color:#c52e28}
+.fileMenu hr {border:none;border-top:1px solid var(--edge);margin:4px 5px}
+#modal #ok.destructive {background:#c83936}
+#body .targetName {white-space:pre-wrap;unicode-bidi:isolate;word-break:break-all}
+#body .modeGrid {display:grid;grid-template-columns:1.35fr repeat(3,1fr);justify-items:center;align-items:center;gap:12px 0;margin:14px 0 18px;font-size:13px}
+.modeGrid span:nth-child(4n+1){justify-self:start}
+.modeGrid span:nth-child(-n+4){font-size:12px;color:var(--muted)}
+#body #editBuffer {height:min(50vh,480px);margin:9px 0;padding:12px;resize:vertical;tab-size:4;font:14px/1.5 Consolas,monospace}
+.editError {color:#b52e2e;font-size:13px;overflow-wrap:anywhere}
+.editError:not(:empty){margin-top:9px}

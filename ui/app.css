@@ -209,6 +209,13 @@ dialog.wide{width:min(780px,85vw)}
 .profile button:last-child{padding:0 4px}
 #reset{color:var(--blue);margin-top:7px}
 #sshForm{padding-bottom:18px}
+.saveOptions{display:flex;align-items:center;gap:18px;flex-wrap:wrap}
+#sshForm .saveOptions label{margin:0}
+#passwordOption:has(input:disabled){color:var(--muted)}
+#passwordHint{margin-top:5px}
+#forgetPassword{height:21px;margin-left:auto;padding:0 2px;font-size:12px;color:var(--blue)}
+#profileError{margin-top:6px;color:#b52e2e;font-size:12px}
+#connection[inert] #sshForm{opacity:.8}
 #sshForm .actions{padding:15px 0 0}
 .pair{display:grid;grid-template-columns:1fr 86px;gap:12px}
 .flex{gap:6px}

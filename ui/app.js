@@ -4,7 +4,7 @@ const all = selector => [...document.querySelectorAll(selector)]
 const icon = (name, cls='') => `<svg aria-hidden="true" class="${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${icons[name]||''}</svg>`
 const esc = text => String(text??'').replace(/[&<>"']/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))
 const read = (key, fallback) => {try {return JSON.parse(localStorage.getItem(key))??fallback} catch {return fallback}}
-const save = (key, value) => {try {localStorage.setItem(key,JSON.stringify(value))} catch {toast('无法保存本地设置')}}
+const save = (key, value) => {try {localStorage.setItem(key,JSON.stringify(value));return true} catch {toast('无法保存本地设置');return false}}
 const sessions = new Map()
 const localStats = {samples:[]}
 const preferences = read('settings',{font:15,palette:'navy',cursor:'block'})
@@ -75,6 +75,7 @@ function refreshStatus() {
   fileControls()
 }
 function select(s) {
+  dismissMenu()
   if(active) active.draft=$('line').value
   active=s
   for(const tab of sessions.values()) tab.el.hidden=tab!==s
@@ -87,6 +88,7 @@ function select(s) {
   renderFiles()
   renderTransfers()
   s.term.focus()
+  resumeEditor(s)
 }
 function start(target=null) {
   const id=++serial
@@ -151,6 +153,7 @@ async function promptNext() {
 }
 for(const dialog of all('dialog'))dialog.addEventListener('close',()=>setTimeout(promptNext,0))
 window.receive=({id,kind,value})=>{
+  if(kind==='passwordForgotten'){finishForgetting(value);return}
   if(kind==='key'){$('key').value=value;return}
   const s=id===0?localStats:sessions.get(id)
   if(!s)return
@@ -166,6 +169,9 @@ window.receive=({id,kind,value})=>{
     return
   }
   switch(kind){
+    case 'passwordSaved':
+    case 'passwordMissing':
+    case 'passwordError':passwordResult(s,kind,value);break
     case 'verify': verifications.push([s,value]);promptNext();break
     case 'data':s.term.write(Uint8Array.from(atob(value),c=>c.charCodeAt(0)));break
     case 'ready':
@@ -174,6 +180,7 @@ window.receive=({id,kind,value})=>{
       fileRequest(s,'list',{path:''})
       break
     case 'closed':
+      if(s===active)dismissMenu()
       s.state='closed'
       s.busy=false
       s.term.writeln('\r\n\x1b[38;5;209m'+(value||'会话已结束').replace(/[\x00-\x1f\x7f-\x9f]/g,' ')+'\x1b[0m')
@@ -271,7 +278,7 @@ $('settings').onclick=async()=>{
   const answer=modal('终端设置',`<label>字体大小<input id="font" type="number" min="11" max="26" required value="${preferences.font}"></label>
   <label>配色<select id="palette"><option value="navy">深海蓝</option><option value="black">石墨黑</option><option value="forest">松林绿</option></select></label>
   <label>光标<select id="cursor"><option value="block">方块</option><option value="bar">竖线</option><option value="underline">下划线</option></select></label>
-  <p class="tiny">RustShell 0.1.2 · Ctrl+Shift+T 新建终端 · Ctrl+Shift+F 查找</p>`,'保存')
+  <p class="tiny">RustShell 0.1.4 · Ctrl+Shift+T 新建终端 · Ctrl+Shift+F 查找</p>`,'保存')
   $('palette').value=preferences.palette
   $('cursor').value=preferences.cursor
   if(await answer){
