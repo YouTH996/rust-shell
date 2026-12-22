@@ -19,11 +19,23 @@ const SIZE: Size = Size {
 };
 
 fn capture() -> (Ui, mpsc::UnboundedReceiver<Value>) {
+    capture_with_decision(|_| (files::upload::Choice::Skip, false))
+}
+fn capture_with_decision(
+    decide: impl Fn(&Value) -> (files::upload::Choice, bool) + Send + Sync + 'static,
+) -> (Ui, mpsc::UnboundedReceiver<Value>) {
     let (tx, rx) = mpsc::unbounded_channel();
+    let prompts = files::upload::Prompts::default();
     (
         Ui {
             id: 1,
+            uploads: prompts.clone(),
             sender: Arc::new(move |event| {
+                if event["kind"] == "uploadConflict" {
+                    let value = &event["value"];
+                    let (choice, all) = decide(value);
+                    prompts.answer(value["token"].as_u64().unwrap(), choice, all);
+                }
                 let _ = tx.send(event);
             }),
         },
@@ -169,6 +181,8 @@ impl server::Handler for Fixture {
 }
 struct Directory {
     listed: bool,
+    reject_write: bool,
+    reject_replace: bool,
     modes: HashMap<String, u32>,
     files: HashMap<String, Vec<u8>>,
     dirs: std::collections::HashSet<String>,
@@ -178,6 +192,8 @@ impl Default for Directory {
     fn default() -> Self {
         Self {
             listed: false,
+            reject_write: false,
+            reject_replace: false,
             modes: HashMap::new(),
             files: HashMap::from([("/home/test/已存在.txt".into(), b"original".to_vec())]),
             dirs: ["/", "/home", "/home/test"]
@@ -257,6 +273,9 @@ impl russh_sftp::server::Handler for Directory {
         self.close(id, path.into()).await
     }
     async fn rename(&mut self, id: u32, from: String, to: String) -> Result<Status, StatusCode> {
+        if self.reject_replace && from.contains("/.rustshell-") && !from.ends_with(".bak") {
+            return Err(StatusCode::PermissionDenied);
+        }
         if self.exists(&to) {
             return Err(StatusCode::Failure);
         }
@@ -333,6 +352,9 @@ impl russh_sftp::server::Handler for Directory {
         offset: u64,
         data: Vec<u8>,
     ) -> Result<Status, StatusCode> {
+        if self.reject_write && offset > 0 {
+            return Err(StatusCode::PermissionDenied);
+        }
         let file = self
             .files
             .get_mut(std::str::from_utf8(handle.as_bytes()).unwrap())
@@ -440,7 +462,7 @@ async fn dropped_files_skip_conflicts_keep_current_directory() -> Result<()> {
         && e["value"]["total"] == 13));
     assert_eq!(
         value("uploadSummary"),
-        &json!({"dir":"/home/test","summary":{"uploaded":3,"created":1,"merged":0,"failed":0,"skipped":1}})
+        &json!({"dir":"/home/test","summary":{"uploaded":3,"overwritten":0,"cancelled":false,"created":1,"merged":0,"failed":0,"skipped":1}})
     );
     assert_eq!(value("listing")["path"], "/home");
     std::fs::remove_file(conflict)?;
@@ -495,7 +517,7 @@ async fn recursive_upload_merges_and_preserves_empty_folders() -> Result<()> {
     assert_eq!(
         summary["value"]["summary"],
         json!({
-            "uploaded":4,"created":2,"merged":1,"skipped":3,"failed":1
+            "uploaded":4,"overwritten":0,"cancelled":false,"created":2,"merged":1,"skipped":3,"failed":1
         }),
         "{log:?}"
     );
@@ -535,7 +557,7 @@ async fn recursive_upload_merges_and_preserves_empty_folders() -> Result<()> {
     assert_eq!(
         repeated["value"]["summary"],
         json!({
-            "uploaded":0,"created":0,"merged":3,"skipped":7,"failed":1
+            "uploaded":0,"overwritten":0,"cancelled":false,"created":0,"merged":3,"skipped":7,"failed":1
         })
     );
     for (file, _) in contents {
@@ -545,6 +567,128 @@ async fn recursive_upload_merges_and_preserves_empty_folders() -> Result<()> {
         std::fs::remove_dir(root.join(dir))?
     }
     std::fs::remove_dir(root)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn overwrite_conflicts_once_per_batch_and_cancel_next_batch() -> Result<()> {
+    use files::upload::Choice;
+    let base = "/home/test";
+    let path = "/home/test/已存在.txt";
+    let mut remote = Directory::default();
+    remote.modes.insert(path.into(), 0o750);
+    remote.dirs.insert("/home/test/nested".into());
+    remote
+        .files
+        .insert("/home/test/nested/空文件".into(), b"old".to_vec());
+    remote.links.insert("/home/test/nested/link".into());
+    remote.dirs.insert("/home/test/nested/directory".into());
+    let (client, server) = tokio::io::duplex(256 * 1024);
+    russh_sftp::server::run(server, remote).await;
+    let s = russh_sftp::client::SftpSession::new(client).await?;
+    let dir = data_dir().join("replace-batch");
+    let nested = dir.join("nested");
+    std::fs::create_dir_all(&nested)?;
+    let first = dir.join("已存在.txt");
+    let data = vec![3_u8; 160_000];
+    std::fs::write(&first, &data)?;
+    std::fs::write(nested.join("空文件"), b"")?;
+    std::fs::write(nested.join("link"), b"ignore")?;
+    std::fs::write(nested.join("directory"), b"ignore")?;
+    let (ui, mut events) = capture_with_decision(|v| {
+        assert_eq!(v["path"], "/home/test/已存在.txt");
+        if v["remoteSize"] == 8 {
+            (Choice::Overwrite, true)
+        } else {
+            (Choice::Cancel, false)
+        }
+    });
+    files::upload_batch(
+        &ui,
+        &s,
+        vec![first.clone(), nested],
+        base.into(),
+        base.into(),
+    )
+    .await?;
+    assert!(s.read(path).await? == data);
+    assert_eq!(
+        s.symlink_metadata(path).await?.permissions.unwrap() & 0o777,
+        0o750
+    );
+    assert!(s.read("/home/test/nested/空文件").await?.is_empty());
+    assert!(
+        s.symlink_metadata("/home/test/nested/link")
+            .await?
+            .is_symlink()
+    );
+    assert!(
+        s.symlink_metadata("/home/test/nested/directory")
+            .await?
+            .is_dir()
+    );
+    let log = std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>();
+    assert_eq!(
+        log.iter().filter(|e| e["kind"] == "uploadConflict").count(),
+        1
+    );
+    let summary = &log.iter().find(|e| e["kind"] == "uploadSummary").unwrap()["value"]["summary"];
+    assert_eq!(summary["overwritten"], 2);
+    assert_eq!(summary["skipped"], 2);
+    assert_eq!(summary["failed"], 0);
+    std::fs::write(&first, b"cancel me")?;
+    let second = dir.join("next");
+    std::fs::write(&second, b"new")?;
+    files::upload_batch(&ui, &s, vec![first, second], base.into(), base.into()).await?;
+    assert!(s.read(path).await? == data);
+    assert!(s.symlink_metadata("/home/test/next").await.is_err());
+    assert!(
+        std::iter::from_fn(|| events.try_recv().ok())
+            .any(|e| e["kind"] == "uploadSummary" && e["value"]["summary"]["cancelled"] == true)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn overwrite_preserves_original_on_partial_write_and_rename_failure() -> Result<()> {
+    let dir = data_dir().join("replace-errors");
+    std::fs::create_dir_all(&dir)?;
+    let src = dir.join("已存在.txt");
+    std::fs::write(&src, vec![0x51; 192_000])?;
+    for failed_write in [true, false] {
+        let remote = Directory {
+            reject_write: failed_write,
+            reject_replace: !failed_write,
+            ..Directory::default()
+        };
+        let (client, server) = tokio::io::duplex(256 * 1024);
+        russh_sftp::server::run(server, remote).await;
+        let s = russh_sftp::client::SftpSession::new(client).await?;
+        let (ui, mut events) = capture_with_decision(|_| (files::upload::Choice::Overwrite, false));
+        files::upload_batch(
+            &ui,
+            &s,
+            vec![src.clone()],
+            "/home/test".into(),
+            "/home/test".into(),
+        )
+        .await?;
+        assert_eq!(s.read("/home/test/已存在.txt").await?, b"original");
+        assert_eq!(s.read_dir("/home/test").await?.count(), 1);
+        let log = std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>();
+        assert!(!log.iter().any(|e| e["kind"] == "complete"));
+        let reason = log.iter().find(|e| e["kind"] == "uploadFailed").unwrap()["value"]["reason"]
+            .as_str()
+            .unwrap();
+        assert!(
+            reason.contains(if failed_write {
+                "上传临时文件失败"
+            } else {
+                "已恢复原件"
+            }),
+            "{reason}"
+        );
+    }
     Ok(())
 }
 
@@ -966,11 +1110,15 @@ fn render_workbench() -> Result<()> {
     let mut chmod_request = false;
     let mut submenu_upload = false;
     let mut drop_results = Vec::new();
+    let mut upload_answers = Vec::new();
     let mut start = None;
     let menu_preview = std::env::var_os("RUSTSHELL_MENU_PREVIEW").is_some();
     let password_preview = std::env::var_os("RUSTSHELL_PASSWORD_PREVIEW").is_some();
     let quick_preview = std::env::var_os("RUSTSHELL_QUICK_PREVIEW").is_some();
-    let path = std::env::current_dir()?.join(if quick_preview {
+    let upload_preview = std::env::var_os("RUSTSHELL_UPLOAD_PREVIEW").is_some();
+    let path = std::env::current_dir()?.join(if upload_preview {
+        "target/upload-preview.png"
+    } else if quick_preview {
         "target/quick-preview.png"
     } else if password_preview {
         "target/password-preview.png"
@@ -999,7 +1147,10 @@ fn render_workbench() -> Result<()> {
             } else if message=="quick-ui-ok" {
                 quick_ui=true;
                 start=Some(Instant::now());
-                if quick_preview{
+                if upload_preview{
+                    view.evaluate_script(include_str!("../ui/menu-fixture.js")).unwrap();
+                    view.evaluate_script(r#"dismissMenu();handleFile(active,'uploadConflict',{token:444,local:'D:\\projects\\web\\assets\\app.js',path:'/home/dev/assets/app.js',localSize:48326,remoteSize:30246,localTime:1797821400,remoteTime:1797530400})"#).unwrap();
+                }else if quick_preview{
                     view.evaluate_script("showQuickPreview()").unwrap();
                 }else if password_preview{
                     view.evaluate_script("openConnection({alias:'开发服务器',user:'dev',host:'example.test',port:22});$('rememberPassword').click()").unwrap();
@@ -1057,6 +1208,12 @@ fn render_workbench() -> Result<()> {
                                 change: files::actions::Change::Chmod { mode: 0o4754 },
                             },
                     } if path == "/home/test" && name == "文档" => chmod_request = true,
+                    Command::UploadDecision {token,choice,apply_all}=>{
+                        use files::upload::Choice;
+                        assert_eq!(request.id,1);
+                        let action=match choice{Choice::Overwrite=>"overwrite",Choice::Skip=>"skip",Choice::Cancel=>"cancel"};
+                        upload_answers.push((token,action,apply_all));
+                    }
                     Command::FileDrop { token, path, .. } => drop_results.push((token, path)),
                     _ => {}
                 }
@@ -1111,6 +1268,14 @@ fn render_workbench() -> Result<()> {
         "menu={menu_ui}, upload={submenu_upload}, chmod={chmod_request}"
     );
     assert_eq!(
+        upload_answers,
+        vec![
+            (101, "overwrite", true),
+            (102, "skip", false),
+            (103, "cancel", false)
+        ]
+    );
+    assert_eq!(
         drop_results,
         vec![
             (1, None),
@@ -1118,7 +1283,7 @@ fn render_workbench() -> Result<()> {
             (3, Some("/home/test/文档".into())),
             (4, Some("/home/test/文档".into())),
             (5, Some("/home".into())),
-            (6, None),
+            (6, Some("/home/test".into())),
             (7, None)
         ]
     );

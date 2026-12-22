@@ -1,13 +1,11 @@
-use super::{SftpSession, Ui, actions};
+use super::{
+    SftpSession, Ui, actions,
+    replace::{self, unique},
+};
 use anyhow::{Context, Result, bail, ensure};
-use russh_sftp::protocol::{FileAttributes, OpenFlags};
 use serde::Deserialize;
 use serde_json::json;
-use std::{
-    path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::path::{Path, PathBuf};
 use tokio::{
     fs,
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
@@ -37,18 +35,6 @@ impl Drop for Scratch {
     }
 }
 
-fn unique() -> String {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    format!(
-        ".rustshell-{}-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    )
-}
 async fn text_from(src: impl AsyncRead + Unpin) -> Result<String> {
     let mut bytes = Vec::new();
     src.take(LIMIT as u64 + 1).read_to_end(&mut bytes).await?;
@@ -142,57 +128,17 @@ async fn store_remote(
     original: &str,
     text: &str,
 ) -> Result<()> {
-    let tmp = actions::target(dir, &unique(), true)?;
     let meta = s.symlink_metadata(path).await?;
-    ensure!(meta.is_regular(), "仅保存普通文件");
-    let mode = meta.permissions.context("无法取得原有权限，已停止保存")? & 0o777;
-    let mut file = s
-        .open_with_flags_and_attributes(
-            tmp.as_str(),
-            OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::EXCLUDE,
-            FileAttributes {
-                permissions: Some(0o600),
-                ..Default::default()
-            },
-        )
-        .await
-        .context("无法在原目录创建临时文件")?;
-    let result: Result<()> = async {
+    replace::remote(s, dir, path, &meta, text.len() as u64, async |mut file| {
         file.write_all(text.as_bytes()).await?;
         file.shutdown().await?;
-        s.set_metadata(
-            tmp.as_str(),
-            FileAttributes {
-                permissions: Some(mode),
-                ..Default::default()
-            },
-        )
-        .await?;
         ensure!(
             load(Some(s), path).await? == original,
             "原文件已变更，请保留修改并重新打开文件"
         );
-        if !s.posix_rename(tmp.as_str(), path).await? {
-            // SFTP v3 rename cannot overwrite. Keep a recoverable original until commit.
-            let backup = actions::target(dir, &unique(), true)?;
-            s.rename(path, backup.as_str()).await?;
-            if let Err(e) = s.rename(tmp.as_str(), path).await {
-                s.rename(backup.as_str(), path)
-                    .await
-                    .with_context(|| format!("替换失败，原件保留在 {backup}"))?;
-                return Err(e).context("替换失败，已恢复原件");
-            }
-            s.remove_file(backup.as_str())
-                .await
-                .with_context(|| format!("已保存，但原件副本仍在 {backup}"))?;
-        }
         Ok(())
-    }
-    .await;
-    if result.is_err() {
-        let _ = s.remove_file(tmp).await;
-    }
-    result
+    })
+    .await
 }
 
 impl Document {

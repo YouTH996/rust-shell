@@ -29,7 +29,7 @@ async function copyText(text) {
 }
 function modal(title,body,ok='确定',wide=false) {
   const dialog=$('modal')
-  if (dialog.open) return Promise.resolve(false)
+  if (dialog.open||$('uploadConflict').open) return Promise.resolve(false)
   $('modalTitle').textContent=title
   $('body').innerHTML=body
   $('ok').textContent=ok
@@ -145,7 +145,7 @@ async function closeSession(s) {
 }
 const verifications=[]
 async function promptNext() {
-  if(!verifications.length || $('modal').open || $('connection').open)return
+  if(!verifications.length || document.querySelector('dialog[open]'))return
   const [s,value]=verifications.shift()
   if(s.state!=='waiting'||!sessions.has(s.id))return promptNext()
   const accept=await modal('验证 SSH 主机',`<p>首次连接 ${esc(value.host)}。请通过可信渠道核对 ${esc(value.algorithm)} 指纹，确认后将保存到本机。</p><code>${esc(value.fingerprint)}</code>`,'信任并继续')
@@ -183,6 +183,7 @@ window.receive=({id,kind,value})=>{
     case 'closed':
       if(s===active)dismissMenu()
       s.state='closed'
+      clearUploadQuestion(s)
       s.busy=false
       s.term.writeln('\r\n\x1b[38;5;209m'+(value||'会话已结束').replace(/[\x00-\x1f\x7f-\x9f]/g,' ')+'\x1b[0m')
       s.term.writeln('\x1b[90m按 Enter 重新连接\x1b[0m')
@@ -278,7 +279,7 @@ $('settings').onclick=async()=>{
   const answer=modal('终端设置',`<label>字体大小<input id="font" type="number" min="11" max="26" required value="${preferences.font}"></label>
   <label>配色<select id="palette"><option value="navy">深海蓝</option><option value="black">石墨黑</option><option value="forest">松林绿</option></select></label>
   <label>光标<select id="cursor"><option value="block">方块</option><option value="bar">竖线</option><option value="underline">下划线</option></select></label>
-  <p class="tiny">RustShell 0.1.5 · Ctrl+Shift+T 新建终端 · Ctrl+Shift+F 查找</p>`,'保存')
+  <p class="tiny">RustShell 0.1.6 · Ctrl+Shift+T 新建终端 · Ctrl+Shift+F 查找</p>`,'保存')
   $('palette').value=preferences.palette
   $('cursor').value=preferences.cursor
   if(await answer){

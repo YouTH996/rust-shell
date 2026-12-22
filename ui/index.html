@@ -140,6 +140,26 @@
     </form>
   </div>
 </dialog>
+<dialog id="uploadConflict" aria-labelledby="conflictTitle">
+  <div class="dialogTitle"><h2 data-i="FileBox" id="conflictTitle">远端已有同名文件</h2><button type="button" data-dismiss data-i="X" title="取消本次上传"></button></div>
+  <div class="conflictBody">
+    <div id="conflictHost"></div>
+    <div class="conflictFile">
+      <div><b>本地文件</b><span id="localDetails"></span></div>
+      <code id="conflictLocal"></code>
+    </div>
+    <div class="conflictFile">
+      <div><b>远端文件</b><span id="remoteDetails"></span></div>
+      <code id="conflictRemote"></code>
+    </div>
+    <label class="checkbox"><input id="conflictAll" type="checkbox">将选择应用到本次上传中其余的同名文件</label>
+  </div>
+  <div class="actions">
+    <button id="cancelUpload" title="停止上传剩余项目，已完成的项目会保留">取消上传</button>
+    <button id="skipUpload">跳过</button>
+    <button id="replaceUpload" class="primary">覆盖</button>
+  </div>
+</dialog>
 <dialog id="modal"><form id="modalForm">
   <div class="dialogTitle"><h2 id="modalTitle"></h2><button type="button" data-dismiss data-i="X" title="关闭"></button></div>
   <div id="body"></div><div class="actions"><button type="button" data-dismiss id="cancel">取消</button><button id="ok" class="primary">确定</button></div>

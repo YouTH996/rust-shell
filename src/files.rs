@@ -1,7 +1,8 @@
 pub(crate) mod actions;
 pub(crate) mod editor;
 pub(crate) mod pack;
-mod upload;
+mod replace;
+pub(crate) mod upload;
 use crate::{Ui, local};
 use anyhow::{Context, Result, ensure};
 use russh_sftp::client::SftpSession;
@@ -179,7 +180,7 @@ async fn list(sftp: Option<&SftpSession>, path: String) -> Result<Listing> {
     Ok(Listing { path, entries })
 }
 
-async fn transfer(
+async fn copy_with_progress(
     ui: &Ui,
     name: &str,
     total: u64,
@@ -204,7 +205,6 @@ async fn transfer(
     }
     output.shutdown().await?;
     ensure!(done == total, "传输期间文件大小发生变化，请核对目标文件");
-    ui.emit("complete", json!({"name":name,"total":done}));
     Ok(())
 }
 
@@ -220,9 +220,11 @@ pub(super) async fn download(ui: &Ui, s: &SftpSession, path: &str, dst: &Path) -
         .open(dst)
         .await
         .context("无法创建本地文件，请选择未使用的文件名")?;
-    transfer(ui, name, meta.len(), input, output)
+    copy_with_progress(ui, name, meta.len(), input, output)
         .await
-        .context("下载中断，本地文件可能不完整")
+        .context("下载中断，本地文件可能不完整")?;
+    ui.emit("complete", json!({"name":name,"total":meta.len()}));
+    Ok(())
 }
 
 pub(super) async fn upload_batch(

@@ -9,6 +9,7 @@
     window.fileDrag({phase:'enter',point,count:2})
     window.fileDrag({phase:'over',point})
     if(token===3&&!node.closest('.dropTarget'))throw Error('missing folder highlight')
+    if(token===6&&(!$('terminals').classList.contains('dropTarget')||!$('dropHint').textContent.includes('/home/test')))throw Error('missing terminal target')
     window.fileDrag({phase:'drop',point,count:2,token})
     if(document.querySelector('.dropTarget')||!$('dropHint').hidden)throw Error('stale highlight')
     s.busy=false
@@ -28,6 +29,24 @@
   fileControls()
   if($('uploadFolder').hidden || $('uploadFolder').disabled)throw Error('missing directory picker')
   $('uploadFolder').click()
+  const sample={local:'C:\\demo\\<项目>.zip',path:'/home/test/<项目>.zip',localSize:2048,remoteSize:980,localTime:1785300000,remoteTime:1785100000}
+  const closeChoice=async(id)=>{
+    const closed=new Promise(resolve=>conflictDialog.addEventListener('close',resolve,{once:true}))
+    $(id).click()
+    await closed
+  }
+  handleFile(s,'uploadStart',{name:'<项目>.zip',dir:s.path,uploaded:0})
+  handleFile(s,'uploadConflict',{...sample,token:101})
+  if(!conflictDialog.open||$('conflictRemote').textContent!==sample.path||$('conflictAll').checked||document.activeElement!==$('skipUpload'))throw Error('bad conflict details or default choice')
+  $('conflictAll').click()
+  await closeChoice('replaceUpload')
+  handleFile(s,'complete',{name:'<项目>.zip',total:2048,overwritten:true})
+  if(s.transfers.at(-1).status!=='已覆盖')throw Error('overwrite history')
+  handleFile(s,'uploadConflict',{...sample,token:102})
+  if($('conflictAll').checked)throw Error('stale batch confirmation')
+  await closeChoice('skipUpload')
+  handleFile(s,'uploadConflict',{...sample,token:103})
+  await closeChoice('cancelUpload')
   handleFile(s,'uploadStart',{name:'文件夹',dir:s.path,uploaded:0})
   handleFile(s,'uploadFolder',{created:true})
   handleFile(s,'uploadStart',{name:'保护.txt',dir:s.path+'/文件夹',uploaded:0})

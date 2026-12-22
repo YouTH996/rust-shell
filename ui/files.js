@@ -18,9 +18,9 @@ function destinationAt(point) {
   const el=document.elementFromPoint(point[0]/devicePixelRatio,point[1]/devicePixelRatio)
   const folder=el?.closest('[data-destination]')
   if(folder)return {node:folder,path:folder.dataset.destination}
-  const area=el?.closest('#files .table,#crumbs')
+  const area=el?.closest('#files .table,#crumbs,#terminals')
   if(area)return {node:area,path:s.path}
-  return {error:'请拖到远程文件列表或目标文件夹'}
+  return {error:'请拖到 SSH 终端、远程文件列表或目标文件夹'}
 }
 window.fileDrag=({phase,point,count,token})=>{
   if(phase==='enter')dismissMenu()
@@ -50,8 +50,10 @@ window.fileDrag=({phase,point,count,token})=>{
   }
   const hint=$('dropHint')
   hint.classList.toggle('invalid',!!error)
-  hint.textContent=error||('松开上传 '+dragCount+' 项到 '+(path||'远程主目录')+'（包含子目录）')
-  hint.style.bottom=Math.max(38,innerHeight-$('dock').getBoundingClientRect().top+9)+'px'
+  const terminal=node===$('terminals')
+  hint.classList.toggle('terminalDrop',terminal)
+  hint.textContent=error||('松开上传 '+dragCount+' 项到 '+(terminal?'文件管理当前目录 ':'')+(path||'远程主目录')+'（包含子目录）')
+  hint.style.bottom=Math.max(38,innerHeight-$(terminal?'commandBar':'dock').getBoundingClientRect().top+9)+'px'
   hint.hidden=false
 }
 const sep = s => s.target?'/':'\\'
@@ -89,6 +91,42 @@ function fileControls(){
   $('count').textContent=p?.action==='upload'?'已上传 '+p.uploaded+' 个文件'+(p.total?' · 当前文件 '+Math.floor(p.done/p.total*100)+'%':''):
     s.busy?'文件操作中…':s.path?s.entries.length+' 项':''
 }
+const conflictDialog=$('uploadConflict')
+let questionSession=null
+function clearUploadQuestion(s){
+  s.uploadQuestion=null
+  if(questionSession===s&&conflictDialog.open)conflictDialog.close('cancel')
+}
+function showUploadQuestion(){
+  if(questionSession||document.querySelector('dialog[open]'))return
+  const s=[...sessions.values()].find(item=>item.uploadQuestion&&item.state==='online')
+  if(!s)return
+  questionSession=s
+  const file=s.uploadQuestion
+  const details=(size,time)=>[size==null?'大小未知':bytes(size),time?formatDate(time):''].filter(Boolean).join(' · ')
+  $('conflictHost').textContent='上传至 '+s.target.user+'@'+s.target.host+':'+(s.target.port||22)
+  $('conflictLocal').textContent=file.local
+  $('conflictRemote').textContent=file.path
+  $('localDetails').textContent=details(file.localSize,file.localTime)
+  $('remoteDetails').textContent=details(file.remoteSize,file.remoteTime)
+  $('conflictAll').checked=false
+  conflictDialog.returnValue='cancel'
+  conflictDialog.showModal()
+  $('skipUpload').focus()
+}
+$('cancelUpload').onclick=()=>conflictDialog.close('cancel')
+$('skipUpload').onclick=()=>conflictDialog.close('skip')
+$('replaceUpload').onclick=()=>conflictDialog.close('overwrite')
+conflictDialog.onclose=()=>{
+  const s=questionSession
+  questionSession=null
+  if(!s?.uploadQuestion||sessions.get(s.id)!==s||s.state!=='online')return
+  const {token}=s.uploadQuestion
+  s.uploadQuestion=null
+  const choice=conflictDialog.returnValue
+  post(s,'uploadDecision',{token,choice,applyAll:choice!=='cancel'&&$('conflictAll').checked})
+}
+document.addEventListener('close',()=>setTimeout(showUploadQuestion,0),true)
 function handleFile(s,kind,value){
   switch(kind){
     case 'listing':
@@ -122,6 +160,8 @@ function handleFile(s,kind,value){
       if(s===active)modal('文本预览',`<div class="tiny">${esc(value.path)}</div><pre>${esc(value.text)}</pre>`,'关闭',true)
       break
     case 'uploadStart':s.progress={...value,action:'upload',done:0};break
+    case 'uploadConflict':s.uploadQuestion=value;showUploadQuestion();break
+    case 'uploadCancelled':endTransfer(s,'已取消');break
     case 'uploadFolder':
       s.progress.folder=true
       endTransfer(s,value.created?'已创建':'已合并')
@@ -132,8 +172,10 @@ function handleFile(s,kind,value){
       endTransfer(s,kind==='uploadSkipped'?'跳过':'失败')
       break
     case 'uploadSummary':{
-      const {uploaded,created,merged,skipped,failed}=value.summary
+      const {uploaded,overwritten,cancelled,created,merged,skipped,failed}=value.summary
       const parts=['上传 '+uploaded+' 个文件']
+      if(overwritten)parts.push('其中覆盖 '+overwritten+' 个')
+      if(cancelled)parts.unshift('已取消剩余上传')
       if(created)parts.push('新建 '+created+' 个目录')
       if(merged)parts.push('合并 '+merged+' 个目录')
       if(skipped)parts.push('跳过 '+skipped+' 项')
@@ -145,7 +187,7 @@ function handleFile(s,kind,value){
     case 'progress':s.progress={...s.progress,...value,action:s.action};break
     case 'complete':
       s.progress={...s.progress,done:value.total}
-      endTransfer(s,'完成')
+      endTransfer(s,value.overwritten?'已覆盖':'完成')
       if(s.action!=='upload')toast('传输完成 · '+value.name)
       break
     case 'fileIdle':

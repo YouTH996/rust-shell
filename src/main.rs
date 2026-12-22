@@ -31,6 +31,7 @@ enum UiEvent {
 #[derive(Clone)]
 struct Ui {
     id: u32,
+    uploads: files::upload::Prompts,
     sender: std::sync::Arc<dyn Fn(serde_json::Value) + Send + Sync>,
 }
 
@@ -38,6 +39,7 @@ impl Ui {
     fn new(id: u32, proxy: EventLoopProxy<UiEvent>) -> Self {
         Self {
             id,
+            uploads: Default::default(),
             sender: std::sync::Arc::new(move |event| {
                 let _ = proxy.send_event(UiEvent::Send(format!("window.receive?.({event})")));
             }),
@@ -92,6 +94,12 @@ enum Command {
     Trust {
         accept: bool,
     },
+    UploadDecision {
+        token: u64,
+        choice: files::upload::Choice,
+        #[serde(rename = "applyAll")]
+        apply_all: bool,
+    },
     Close,
     ChooseKey,
     ForgetPassword {
@@ -102,6 +110,7 @@ enum Command {
 
 struct Session {
     tx: mpsc::UnboundedSender<Command>,
+    uploads: files::upload::Prompts,
     trust: Option<oneshot::Sender<bool>>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -121,6 +130,7 @@ fn dispatch(sessions: &mut HashMap<u32, Session>, ui: Ui, cmd: Command) {
             sessions.remove(&id);
             let (tx, rx) = mpsc::unbounded_channel();
             let (trust, verify) = oneshot::channel();
+            let uploads = ui.uploads.clone();
             let task = tokio::spawn(async move {
                 let result = if let Some(target) = target {
                     ssh::run(ui.clone(), target, size, rx, verify).await
@@ -133,6 +143,7 @@ fn dispatch(sessions: &mut HashMap<u32, Session>, ui: Ui, cmd: Command) {
                 id,
                 Session {
                     tx,
+                    uploads,
                     trust: Some(trust),
                     task,
                 },
@@ -156,6 +167,15 @@ fn dispatch(sessions: &mut HashMap<u32, Session>, ui: Ui, cmd: Command) {
                     ui.emit("key", path);
                 }
             });
+        }
+        Command::UploadDecision {
+            token,
+            choice,
+            apply_all,
+        } => {
+            if let Some(session) = sessions.get(&id) {
+                session.uploads.answer(token, choice, apply_all);
+            }
         }
         Command::Trust { accept } => {
             if let Some(tx) = sessions.get_mut(&id).and_then(|s| s.trust.take()) {

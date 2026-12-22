@@ -178,6 +178,17 @@ nav svg{width:15px}
 #files .dropTarget,#entries .fileRow.dropTarget{outline:2px solid #3681ef;outline-offset:-2px;background:#e6f1ff;color:#175ccb}
 #dropHint{position:fixed;z-index:12;pointer-events:none;left:50%;bottom:calc(var(--panel) + 6px);transform:translateX(-50%);max-width:80%;white-space:nowrap;text-overflow:ellipsis;overflow:hidden;padding:9px 16px;background:#155ed5;color:#fff;border-radius:8px;box-shadow:0 4px 15px #142a4933}
 #dropHint.invalid{background:#394961}
+#terminals.dropTarget{outline:2px solid #669bff;outline-offset:5px;border-radius:3px}
+#dropHint.terminalDrop{white-space:normal;overflow-wrap:anywhere}
+#uploadConflict{width:min(510px,92vw)}
+.conflictBody{padding:16px 22px 12px}
+#conflictHost{font-size:13px;font-weight:500;overflow-wrap:anywhere;margin-bottom:13px}
+.conflictFile{padding:11px 13px;border-radius:8px;margin:8px 0;background:var(--subtle);border:1px solid var(--edge)}
+.conflictFile>div{display:flex;justify-content:space-between;align-items:center;gap:12px;font-size:12px}
+.conflictFile span{color:#63738b;font-variant-numeric:tabular-nums}
+.conflictFile code{display:block;white-space:pre-wrap;overflow-wrap:anywhere;unicode-bidi:isolate;max-height:16vh;overflow:auto;user-select:text;margin-top:6px;font:13px/1.45 Consolas,"Microsoft YaHei UI",monospace}
+#uploadConflict .checkbox{margin-top:15px}
+#cancelUpload{margin-right:auto}
 footer{grid-area:status;background:var(--subtle);border-top:1px solid var(--edge);padding:0 12px 0 18px;gap:17px;color:#61728d;font-size:11.5px}
 footer button{height:24px;padding:0 4px}
 footer svg{height:14px}
